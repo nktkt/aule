@@ -5,6 +5,7 @@ members = [
     "crates/aule-syntax",
     "crates/aule-check",
     "crates/aule-vm",
+    "crates/aule-host",
     "crates/aule-cli",
 ]
 
@@ -18,3 +19,4 @@ aule-diag = { path = "crates/aule-diag" }
 aule-syntax = { path = "crates/aule-syntax" }
 aule-check = { path = "crates/aule-check" }
 aule-vm = { path = "crates/aule-vm" }
+aule-host = { path = "crates/aule-host" }

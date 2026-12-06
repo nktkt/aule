@@ -1,0 +1,10 @@
+[package]
+name = "aule-host"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aule-diag.workspace = true
+aule-syntax.workspace = true
+aule-check.workspace = true
+aule-vm.workspace = true

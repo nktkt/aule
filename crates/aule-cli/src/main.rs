@@ -1,10 +1,12 @@
-use aule_check::check_module;
+use aule_check::{check_module, Type};
 use aule_diag::{CheckReport, JsonValue};
-use aule_syntax::{format_module, parse_module};
-use aule_vm::{compile_module, run_tests};
+use aule_host::{CapabilityPolicy, ExecutionTrace, LlmConfig, RealHost, ReplayHost, TxSummary};
+use aule_syntax::{format_module, parse_module, FnKind};
+use aule_vm::{compile_module, run_tests, Value, Vm};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,12 @@ fn main() -> ExitCode {
     let cmd = args[0].as_str();
     let mut format = OutputFormat::Json;
     let mut check_only = false;
+    let mut transactional = true;
+    let mut entry: Option<String> = None;
+    let mut trace_path: Option<String> = None;
+    let mut record_path: Option<String> = None;
+    let mut grants: Vec<String> = Vec::new();
+    let mut call_args: Vec<String> = Vec::new();
     let mut file_arg: Option<String> = None;
 
     let mut i = 1;
@@ -45,6 +53,42 @@ fn main() -> ExitCode {
             "--pretty" => format = OutputFormat::Pretty,
             "--json" => format = OutputFormat::Json,
             "--check" => check_only = true,
+            "--no-tx" => transactional = false,
+            "--entry" => {
+                if let Some(val) = args.get(i + 1) {
+                    entry = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--grant" => {
+                if let Some(val) = args.get(i + 1) {
+                    grants.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--arg" => {
+                if let Some(val) = args.get(i + 1) {
+                    call_args.push(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--record" => {
+                if let Some(val) = args.get(i + 1) {
+                    record_path = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--trace" => {
+                if let Some(val) = args.get(i + 1) {
+                    trace_path = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
             other if !other.starts_with('-') && file_arg.is_none() => {
                 file_arg = Some(other.to_string());
             }
@@ -79,6 +123,17 @@ fn main() -> ExitCode {
         "test" => cmd_test(&path, &src, format),
         "inspect" => cmd_inspect(&path, &src, format),
         "fmt" => cmd_fmt(&path, &src, check_only),
+        "run" => cmd_run(
+            &path,
+            &src,
+            entry,
+            call_args,
+            grants,
+            transactional,
+            record_path,
+            format,
+        ),
+        "replay" => cmd_replay(&path, &src, trace_path, format),
         other => {
             eprintln!("Unknown subcommand `{other}`");
             print_usage();
@@ -159,15 +214,7 @@ fn cmd_test(path: &str, src: &str, format: OutputFormat) -> ExitCode {
         }
     }
 
-    let report = CheckReport::from_bag(path, diags);
-    match format {
-        OutputFormat::Json => println!("{}", report.to_json().to_pretty_string()),
-        OutputFormat::Pretty => {
-            for d in &report.diagnostics {
-                println!("{}\n", d.format_pretty());
-            }
-        }
-    }
+    emit_check_failure(path, diags, format);
     ExitCode::from(1)
 }
 
@@ -216,6 +263,327 @@ fn cmd_inspect(path: &str, src: &str, format: OutputFormat) -> ExitCode {
         }
     }
 
+    emit_check_failure(path, diags, format);
+    ExitCode::from(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_run(
+    path: &str,
+    src: &str,
+    entry_opt: Option<String>,
+    raw_args: Vec<String>,
+    grants: Vec<String>,
+    transactional: bool,
+    record_path: Option<String>,
+    format: OutputFormat,
+) -> ExitCode {
+    let (module, mut diags) = parse_module(path, src);
+    if !diags.has_errors() {
+        let (checked, check_diags) = check_module(&module);
+        diags.extend(check_diags.items);
+        if !diags.has_errors() {
+            let entry_name = match entry_opt {
+                Some(name) => name,
+                None => checked
+                    .manifest
+                    .functions
+                    .iter()
+                    .find(|f| f.kind == FnKind::Workflow)
+                    .or_else(|| checked.manifest.functions.first())
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default(),
+            };
+
+            let Some(sig) = checked.fn_sigs.get(&entry_name).cloned() else {
+                let err = JsonValue::object([
+                    ("ok", JsonValue::Bool(false)),
+                    (
+                        "error",
+                        JsonValue::from(format!("Entry function `{entry_name}` not found")),
+                    ),
+                ]);
+                println!("{}", err.to_pretty_string());
+                return ExitCode::from(1);
+            };
+
+            if raw_args.len() != sig.params.len() {
+                let err = JsonValue::object([
+                    ("ok", JsonValue::Bool(false)),
+                    (
+                        "error",
+                        JsonValue::from(format!(
+                            "Entry `{entry_name}` expects {} `--arg` value(s), got {}",
+                            sig.params.len(),
+                            raw_args.len()
+                        )),
+                    ),
+                ]);
+                println!("{}", err.to_pretty_string());
+                return ExitCode::from(2);
+            }
+
+            let mut typed_args = Vec::with_capacity(raw_args.len());
+            for (raw, (pname, pty)) in raw_args.iter().zip(sig.params.iter()) {
+                match parse_cli_arg(raw, pty) {
+                    Ok(v) => typed_args.push(v),
+                    Err(e) => {
+                        let err = JsonValue::object([
+                            ("ok", JsonValue::Bool(false)),
+                            (
+                                "error",
+                                JsonValue::from(format!("Invalid `--arg` for `{pname}: {pty}`: {e}")),
+                            ),
+                        ]);
+                        println!("{}", err.to_pretty_string());
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            let mut policy = CapabilityPolicy::new();
+            for g in &grants {
+                if let Err(e) = policy.add_grant_str(g) {
+                    let err = JsonValue::object([
+                        ("ok", JsonValue::Bool(false)),
+                        ("error", JsonValue::from(e)),
+                    ]);
+                    println!("{}", err.to_pretty_string());
+                    return ExitCode::from(2);
+                }
+            }
+
+            let compiled = compile_module(&checked);
+            let budget = compiled.functions[&entry_name].budget.clone();
+            let mut host = RealHost::new(policy, transactional, LlmConfig::from_env());
+            let mut vm = Vm::new(&compiled, &mut host, budget);
+
+            match vm.call_entry(&entry_name, typed_args.clone()) {
+                Ok(run) => {
+                    let is_err_val = matches!(run.value, Value::Result(Err(_)));
+                    let tx_summaries: Vec<TxSummary> = if is_err_val {
+                        host.rollback_transactions()
+                    } else {
+                        match host.commit_transactions() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let err = JsonValue::object([
+                                    ("ok", JsonValue::Bool(false)),
+                                    ("error", JsonValue::from(e)),
+                                ]);
+                                println!("{}", err.to_pretty_string());
+                                return ExitCode::from(1);
+                            }
+                        }
+                    };
+
+                    if let Some(rec) = &record_path {
+                        let trace = ExecutionTrace {
+                            file: path.to_string(),
+                            entry: entry_name.clone(),
+                            args: typed_args,
+                            events: run.journal.clone(),
+                            final_value: Some(run.value.clone()),
+                        };
+                        if let Err(e) = trace.save(Path::new(rec)) {
+                            eprintln!("Warning: {e}");
+                        }
+                    }
+
+                    let out = JsonValue::object([
+                        ("ok", JsonValue::Bool(!is_err_val)),
+                        ("entry", JsonValue::from(entry_name.clone())),
+                        ("value", run.value.to_diagnostic_json()),
+                        ("usage", run.usage.to_json()),
+                        (
+                            "transactions",
+                            JsonValue::Array(
+                                tx_summaries.iter().map(TxSummary::to_json).collect(),
+                            ),
+                        ),
+                        ("events_count", JsonValue::from(run.journal.len())),
+                    ]);
+
+                    match format {
+                        OutputFormat::Json => println!("{}", out.to_pretty_string()),
+                        OutputFormat::Pretty => {
+                            let status = if is_err_val { "ERR" } else { "OK" };
+                            println!(
+                                "[{status}] {entry_name} -> {} ({} steps, {}ms, {} llm calls, {} tokens)",
+                                run.value,
+                                run.usage.steps,
+                                run.usage.elapsed_ms,
+                                run.usage.llm_calls,
+                                run.usage.tokens
+                            );
+                            for t in &tx_summaries {
+                                let state = if t.committed { "COMMITTED" } else { "ROLLED BACK" };
+                                println!(
+                                    "  tx [{state}] ({}) {} (writes={}, removes={})",
+                                    t.mode,
+                                    t.root.display(),
+                                    t.written_files.len(),
+                                    t.removed_files.len()
+                                );
+                            }
+                        }
+                    }
+                    return if is_err_val {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                }
+                Err(diag) => {
+                    let rolled = host.rollback_transactions();
+                    let out = JsonValue::object([
+                        ("ok", JsonValue::Bool(false)),
+                        ("entry", JsonValue::from(entry_name)),
+                        ("error", diag.to_json()),
+                        (
+                            "transactions",
+                            JsonValue::Array(rolled.iter().map(TxSummary::to_json).collect()),
+                        ),
+                    ]);
+                    match format {
+                        OutputFormat::Json => println!("{}", out.to_pretty_string()),
+                        OutputFormat::Pretty => {
+                            println!("{}", diag.format_pretty());
+                            for t in &rolled {
+                                println!(
+                                    "  tx [ROLLED BACK] ({}) {}",
+                                    t.mode,
+                                    t.root.display()
+                                );
+                            }
+                        }
+                    }
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    emit_check_failure(path, diags, format);
+    ExitCode::from(1)
+}
+
+fn cmd_replay(
+    path: &str,
+    src: &str,
+    trace_path: Option<String>,
+    format: OutputFormat,
+) -> ExitCode {
+    let Some(tpath) = trace_path else {
+        eprintln!("`aule replay` requires `--trace <trace.json>`");
+        return ExitCode::from(2);
+    };
+    let trace = match ExecutionTrace::load(Path::new(&tpath)) {
+        Ok(t) => t,
+        Err(e) => {
+            let err = JsonValue::object([
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::from(e)),
+            ]);
+            println!("{}", err.to_pretty_string());
+            return ExitCode::from(1);
+        }
+    };
+
+    let (module, mut diags) = parse_module(path, src);
+    if !diags.has_errors() {
+        let (checked, check_diags) = check_module(&module);
+        diags.extend(check_diags.items);
+        if !diags.has_errors() {
+            let compiled = compile_module(&checked);
+            let Some(func) = compiled.functions.get(&trace.entry) else {
+                let err = JsonValue::object([
+                    ("ok", JsonValue::Bool(false)),
+                    (
+                        "error",
+                        JsonValue::from(format!("Trace entry `{}` not found in `{path}`", trace.entry)),
+                    ),
+                ]);
+                println!("{}", err.to_pretty_string());
+                return ExitCode::from(1);
+            };
+            let budget = func.budget.clone();
+            let mut replay_host = ReplayHost::new(trace.events);
+            let mut vm = Vm::new(&compiled, &mut replay_host, budget);
+            match vm.call_entry(&trace.entry, trace.args) {
+                Ok(run) => {
+                    let matches_recorded = trace
+                        .final_value
+                        .as_ref()
+                        .map(|expected| expected == &run.value)
+                        .unwrap_or(true);
+                    let remaining = replay_host.remaining_events();
+                    let ok = matches_recorded && remaining == 0;
+                    let out = JsonValue::object([
+                        ("ok", JsonValue::Bool(ok)),
+                        ("entry", JsonValue::from(trace.entry.clone())),
+                        ("matches_recorded", JsonValue::Bool(matches_recorded)),
+                        ("remaining_unconsumed_events", JsonValue::from(remaining)),
+                        ("value", run.value.to_diagnostic_json()),
+                        ("usage", run.usage.to_json()),
+                    ]);
+                    match format {
+                        OutputFormat::Json => println!("{}", out.to_pretty_string()),
+                        OutputFormat::Pretty => {
+                            let status = if ok { "REPLAY OK" } else { "REPLAY DIVERGED" };
+                            println!(
+                                "[{status}] {} -> {} ({} steps, {} tokens, unconsumed={remaining})",
+                                trace.entry, run.value, run.usage.steps, run.usage.tokens
+                            );
+                        }
+                    }
+                    return if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    };
+                }
+                Err(diag) => {
+                    let out = JsonValue::object([
+                        ("ok", JsonValue::Bool(false)),
+                        ("entry", JsonValue::from(trace.entry)),
+                        ("error", diag.to_json()),
+                    ]);
+                    match format {
+                        OutputFormat::Json => println!("{}", out.to_pretty_string()),
+                        OutputFormat::Pretty => println!("{}", diag.format_pretty()),
+                    }
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    emit_check_failure(path, diags, format);
+    ExitCode::from(1)
+}
+
+fn parse_cli_arg(raw: &str, ty: &Type) -> Result<Value, String> {
+    match ty {
+        Type::Path => Ok(Value::Path(raw.to_string())),
+        Type::String => Ok(Value::String(raw.to_string())),
+        Type::Int => raw
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|e| format!("expected Int: {e}")),
+        Type::Float => raw
+            .parse::<f64>()
+            .map(Value::Float)
+            .map_err(|e| format!("expected Float: {e}")),
+        Type::Bool => raw
+            .parse::<bool>()
+            .map(Value::Bool)
+            .map_err(|e| format!("expected Bool (`true`/`false`): {e}")),
+        other => Err(format!("CLI `--arg` does not support `{other}` directly yet")),
+    }
+}
+
+fn emit_check_failure(path: &str, diags: aule_diag::DiagnosticBag, format: OutputFormat) {
     let report = CheckReport::from_bag(path, diags);
     match format {
         OutputFormat::Json => println!("{}", report.to_json().to_pretty_string()),
@@ -225,7 +593,6 @@ fn cmd_inspect(path: &str, src: &str, format: OutputFormat) -> ExitCode {
             }
         }
     }
-    ExitCode::from(1)
 }
 
 fn cmd_fmt(path: &str, src: &str, check_only: bool) -> ExitCode {
@@ -258,6 +625,8 @@ fn print_usage() {
          \taule check   <file.aule> [--json | --pretty]\n\
          \taule test    <file.aule> [--json | --pretty]\n\
          \taule inspect <file.aule> [--json | --pretty]\n\
-         \taule fmt     <file.aule> [--check]"
+         \taule fmt     <file.aule> [--check]\n\
+         \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--json | --pretty]\n\
+         \taule replay  <file.aule> --trace <trace.json> [--json | --pretty]"
     );
 }

@@ -1,0 +1,31 @@
+type IndexReport {
+  file_count: Int,
+  index_path: Path,
+}
+
+workflow build_markdown_index(root: Path) -> Result<IndexReport, String>
+  requires [fs.read(root), fs.write(root)]
+  budget   { steps: 100_000, mem: 16MB, time: 10s }
+  ensures  |out| out.file_count >= 0
+{
+  let files = fs.glob(root, "**/*.md")?;
+  let mut lines: List<String> = ["# Markdown Index"];
+  for f in files {
+    let fname = f.file_name().unwrap_or("unknown");
+    lines.push("- " + fname);
+  }
+  let out_path = root.join("INDEX.txt");
+  fs.write(out_path, lines.join("\n"))?;
+  return Ok(IndexReport {
+    file_count: files.len(),
+    index_path: out_path,
+  });
+}
+
+test "build_markdown_index writes summary deterministically" {
+  mock fs.glob("/work", "**/*.md") => Ok([Path("/work/a.md"), Path("/work/b.md")]);
+  mock fs.write(Path("/work/INDEX.txt"), "# Markdown Index\n- a.md\n- b.md") => Ok(());
+
+  let rep = build_markdown_index(Path("/work"))?;
+  assert(rep.file_count == 2);
+}

@@ -16,6 +16,7 @@ version = "0.1.0"
 dependencies = [
  "aule-check",
  "aule-diag",
+ "aule-host",
  "aule-syntax",
  "aule-vm",
 ]
@@ -23,6 +24,16 @@ dependencies = [
 [[package]]
 name = "aule-diag"
 version = "0.1.0"
+
+[[package]]
+name = "aule-host"
+version = "0.1.0"
+dependencies = [
+ "aule-check",
+ "aule-diag",
+ "aule-syntax",
+ "aule-vm",
+]
 
 [[package]]
 name = "aule-syntax"

@@ -343,4 +343,209 @@ impl Value {
             other => Err(format!("JSON deserialization not supported for `{other}`")),
         }
     }
+
+    /// Lossless tagged JSON representation for deterministic replay logs.
+    /// Secrets are never written; they serialize as a redacted sentinel.
+    pub fn to_tagged_json(&self) -> JsonValue {
+        match self {
+            Value::Int(v) => JsonValue::object([("t", "Int".into()), ("v", JsonValue::Int(*v))]),
+            Value::Float(v) => {
+                JsonValue::object([("t", "Float".into()), ("v", JsonValue::Float(*v))])
+            }
+            Value::Bool(b) => {
+                JsonValue::object([("t", "Bool".into()), ("v", JsonValue::Bool(*b))])
+            }
+            Value::String(s) => {
+                JsonValue::object([("t", "String".into()), ("v", JsonValue::from(s.clone()))])
+            }
+            Value::Path(p) => {
+                JsonValue::object([("t", "Path".into()), ("v", JsonValue::from(p.clone()))])
+            }
+            Value::DurationMs(ms) => {
+                JsonValue::object([("t", "Duration".into()), ("v", JsonValue::from(*ms))])
+            }
+            Value::Bytes(b) => JsonValue::object([
+                ("t", "Bytes".into()),
+                (
+                    "v",
+                    JsonValue::Array(b.iter().map(|x| JsonValue::Int(*x as i64)).collect()),
+                ),
+            ]),
+            Value::Unit => JsonValue::object([("t", "Unit".into())]),
+            Value::Secret(_) => JsonValue::object([("t", "Secret".into())]),
+            Value::List(xs) => JsonValue::object([
+                ("t", "List".into()),
+                ("v", JsonValue::Array(xs.iter().map(Value::to_tagged_json).collect())),
+            ]),
+            Value::Map(m) => {
+                let mut obj = BTreeMap::new();
+                for (k, v) in m {
+                    obj.insert(k.clone(), v.to_tagged_json());
+                }
+                JsonValue::object([("t", "Map".into()), ("v", JsonValue::Object(obj))])
+            }
+            Value::Record { type_name, fields } => {
+                let mut obj = BTreeMap::new();
+                for (k, v) in fields {
+                    obj.insert(k.clone(), v.to_tagged_json());
+                }
+                JsonValue::object([
+                    ("t", "Record".into()),
+                    ("name", JsonValue::from(type_name.clone())),
+                    ("fields", JsonValue::Object(obj)),
+                ])
+            }
+            Value::Enum {
+                enum_name,
+                variant,
+                payload,
+            } => {
+                let mut map = BTreeMap::new();
+                map.insert("t".into(), "Enum".into());
+                map.insert("enum_name".into(), JsonValue::from(enum_name.clone()));
+                map.insert("variant".into(), JsonValue::from(variant.clone()));
+                if let Some(p) = payload {
+                    map.insert("payload".into(), p.to_tagged_json());
+                }
+                JsonValue::Object(map)
+            }
+            Value::Option(Some(v)) => {
+                JsonValue::object([("t", "Some".into()), ("v", v.to_tagged_json())])
+            }
+            Value::Option(None) => JsonValue::object([("t", "None".into())]),
+            Value::Result(Ok(v)) => {
+                JsonValue::object([("t", "Ok".into()), ("v", v.to_tagged_json())])
+            }
+            Value::Result(Err(e)) => {
+                JsonValue::object([("t", "Err".into()), ("v", e.to_tagged_json())])
+            }
+        }
+    }
+
+    pub fn from_tagged_json(j: &JsonValue) -> std::result::Result<Value, String> {
+        let tag = j
+            .get("t")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("tagged value missing `t`: {j}"))?;
+        match tag {
+            "Int" => Ok(Value::Int(
+                j.get("v")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("invalid tagged Int")?,
+            )),
+            "Float" => Ok(Value::Float(
+                j.get("v")
+                    .and_then(|v| v.as_f64())
+                    .ok_or("invalid tagged Float")?,
+            )),
+            "Bool" => Ok(Value::Bool(
+                j.get("v")
+                    .and_then(|v| v.as_bool())
+                    .ok_or("invalid tagged Bool")?,
+            )),
+            "String" => Ok(Value::String(
+                j.get("v")
+                    .and_then(|v| v.as_str())
+                    .ok_or("invalid tagged String")?
+                    .to_string(),
+            )),
+            "Path" => Ok(Value::Path(
+                j.get("v")
+                    .and_then(|v| v.as_str())
+                    .ok_or("invalid tagged Path")?
+                    .to_string(),
+            )),
+            "Duration" => Ok(Value::DurationMs(
+                j.get("v")
+                    .and_then(|v| v.as_u64())
+                    .ok_or("invalid tagged Duration")?,
+            )),
+            "Bytes" => {
+                let arr = j
+                    .get("v")
+                    .and_then(|v| v.as_array())
+                    .ok_or("invalid tagged Bytes")?;
+                let mut out = Vec::with_capacity(arr.len());
+                for x in arr {
+                    out.push(x.as_i64().ok_or("invalid byte")? as u8);
+                }
+                Ok(Value::Bytes(out))
+            }
+            "Unit" => Ok(Value::Unit),
+            "Secret" => Ok(Value::Secret("<REPLAY_REDACTED>".into())),
+            "List" => {
+                let arr = j
+                    .get("v")
+                    .and_then(|v| v.as_array())
+                    .ok_or("invalid tagged List")?;
+                let mut out = Vec::with_capacity(arr.len());
+                for x in arr {
+                    out.push(Value::from_tagged_json(x)?);
+                }
+                Ok(Value::List(out))
+            }
+            "Map" => {
+                let obj = j
+                    .get("v")
+                    .and_then(|v| v.as_object())
+                    .ok_or("invalid tagged Map")?;
+                let mut out = BTreeMap::new();
+                for (k, v) in obj {
+                    out.insert(k.clone(), Value::from_tagged_json(v)?);
+                }
+                Ok(Value::Map(out))
+            }
+            "Record" => {
+                let name = j
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or("invalid tagged Record name")?
+                    .to_string();
+                let obj = j
+                    .get("fields")
+                    .and_then(|v| v.as_object())
+                    .ok_or("invalid tagged Record fields")?;
+                let mut fields = BTreeMap::new();
+                for (k, v) in obj {
+                    fields.insert(k.clone(), Value::from_tagged_json(v)?);
+                }
+                Ok(Value::Record {
+                    type_name: name,
+                    fields,
+                })
+            }
+            "Enum" => {
+                let enum_name = j
+                    .get("enum_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or("invalid tagged Enum name")?
+                    .to_string();
+                let variant = j
+                    .get("variant")
+                    .and_then(|v| v.as_str())
+                    .ok_or("invalid tagged Enum variant")?
+                    .to_string();
+                let payload = match j.get("payload") {
+                    Some(p) => Some(Box::new(Value::from_tagged_json(p)?)),
+                    None => None,
+                };
+                Ok(Value::Enum {
+                    enum_name,
+                    variant,
+                    payload,
+                })
+            }
+            "Some" => Ok(Value::Option(Some(Box::new(Value::from_tagged_json(
+                j.get("v").ok_or("missing Some.v")?,
+            )?)))),
+            "None" => Ok(Value::Option(None)),
+            "Ok" => Ok(Value::Result(Ok(Box::new(Value::from_tagged_json(
+                j.get("v").ok_or("missing Ok.v")?,
+            )?)))),
+            "Err" => Ok(Value::Result(Err(Box::new(Value::from_tagged_json(
+                j.get("v").ok_or("missing Err.v")?,
+            )?)))),
+            other => Err(format!("unknown tagged value type `{other}`")),
+        }
+    }
 }

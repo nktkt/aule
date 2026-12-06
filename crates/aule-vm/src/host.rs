@@ -29,6 +29,8 @@ pub struct JournalEvent {
     pub target: String,
     pub args: Vec<JsonValue>,
     pub result: JsonValue,
+    pub tagged_result: JsonValue,
+    pub tokens: u64,
 }
 
 impl JournalEvent {
@@ -39,7 +41,36 @@ impl JournalEvent {
             ("target", JsonValue::from(self.target.clone())),
             ("args", JsonValue::Array(self.args.clone())),
             ("result", self.result.clone()),
+            ("tagged_result", self.tagged_result.clone()),
+            ("tokens", JsonValue::from(self.tokens)),
         ])
+    }
+
+    pub fn from_json(j: &JsonValue) -> std::result::Result<Self, String> {
+        Ok(Self {
+            seq: j.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+            kind: j
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .ok_or("journal event missing `kind`")?
+                .to_string(),
+            target: j
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or("journal event missing `target`")?
+                .to_string(),
+            args: j
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|s| s.to_vec())
+                .unwrap_or_default(),
+            result: j.get("result").cloned().unwrap_or(JsonValue::Null),
+            tagged_result: j
+                .get("tagged_result")
+                .cloned()
+                .ok_or("journal event missing `tagged_result`")?,
+            tokens: j.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+        })
     }
 }
 
@@ -106,6 +137,8 @@ impl MockHost {
             target: target.into(),
             args: args.iter().map(Value::to_diagnostic_json).collect(),
             result: result.to_diagnostic_json(),
+            tagged_result: result.to_tagged_json(),
+            tokens: if kind == "infer" { 100 } else { 0 },
         });
     }
 

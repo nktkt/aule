@@ -52,6 +52,14 @@ cargo run --bin aule -- run examples/local_workspace_tx.aule \
 
 # Deterministically replay a recorded trace 100% offline (zero FS/LLM calls)
 cargo run --bin aule -- replay examples/local_workspace_tx.aule --trace /tmp/trace.json --pretty
+
+# Autonomous zero-human-intervention goal execution (DeepSeek forges -> checks -> tests -> APFS executes)
+export DEEPSEEK_API_KEY="sk-..."
+cargo run --bin aule -- goal "Scan all markdown files and write SUMMARY.md" \
+  --workspace /tmp/my_docs \
+  --grant fs.write:/tmp/my_docs \
+  --save-dir /tmp/forged_out \
+  --pretty
 ```
 
 ---
@@ -64,10 +72,12 @@ crates/
 ├── aule-syntax/   # Lexer, recursive-descent parser, AST, canonical formatter
 ├── aule-check/    # Bidirectional type checker, 3-tier effects, capability subsumption, Secret<T> isolation, JSON Schema
 ├── aule-vm/       # Bytecode compiler, budget-bounded stack VM, ensures verification, MockHost, offline forge verifier
-├── aule-host/     # CapabilityPolicy sandbox, macOS APFS clonefile(2) transactions, DeepSeek client, ReplayHost
-└── aule-cli/      # Unified `aule` CLI (`check`, `test`, `inspect`, `fmt`, `run`, `replay`)
+├── aule-host/     # CapabilityPolicy sandbox, macOS APFS clonefile(2) transactions, DeepSeek client, ReplayHost, GoalRunner
+└── aule-cli/      # Unified `aule` CLI (`check`, `test`, `inspect`, `fmt`, `run`, `replay`, `goal`)
 docs/
-└── SPEC_COMPACT.md  # Compact specification designed for direct LLM system-prompt injection
+└── SPEC_COMPACT.md  # Compact specification embedded into the binary for DeepSeek prompt injection
+std/
+└── goal.aule        # Bootstrap self-forging harness written in Aule itself
 examples/
 ├── summarize_docs.aule
 ├── self_forge.aule
@@ -79,5 +89,5 @@ examples/
 
 - [x] **Phase 1**: Zero-dependency language core, static capability/secret/effect/budget checker, bounded bytecode VM, built-in `test`/`mock`, offline `forge` verifier, `aule` CLI
 - [x] **Phase 2**: `aule-host` — sandboxed FS (symlink/traversal confinement), macOS APFS `clonefile(2)` copy-on-write transactions & auto-rollback, DeepSeek OpenAI-compatible provider (`fast` / `reason`, schema-validated auto-retry), `aule run` & deterministic offline `aule replay`
-- [ ] **Phase 3**: Full autonomous `aule goal` self-forging & self-repairing harness loop
+- [x] **Phase 3**: Full autonomous `aule goal` 4-gate self-forging & self-repairing harness loop (`check` → policy double-lock → built-in `test` → APFS transactional execution & rollback → artifact + replay trace persistence)
 - [ ] **Phase 4**: Persistent verified toolbox registry (`~/.aule/toolbox/`) & optional macOS native Swift bridge

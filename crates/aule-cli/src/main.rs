@@ -1,12 +1,15 @@
 use aule_check::{check_module, Type};
 use aule_diag::{CheckReport, JsonValue};
-use aule_host::{CapabilityPolicy, ExecutionTrace, LlmConfig, RealHost, ReplayHost, TxSummary};
+use aule_host::{
+    run_goal, CapabilityPolicy, ExecutionTrace, GoalConfig, LlmConfig, RealHost, ReplayHost,
+    TxSummary,
+};
 use aule_syntax::{format_module, parse_module, FnKind};
 use aule_vm::{compile_module, run_tests, Value, Vm};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,10 @@ fn main() -> ExitCode {
     let mut entry: Option<String> = None;
     let mut trace_path: Option<String> = None;
     let mut record_path: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut save_dir: Option<String> = None;
+    let mut model_profile = "reason".to_string();
+    let mut max_attempts: usize = 5;
     let mut grants: Vec<String> = Vec::new();
     let mut call_args: Vec<String> = Vec::new();
     let mut file_arg: Option<String> = None;
@@ -57,6 +64,40 @@ fn main() -> ExitCode {
             "--entry" => {
                 if let Some(val) = args.get(i + 1) {
                     entry = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--workspace" => {
+                if let Some(val) = args.get(i + 1) {
+                    workspace = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--save-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    save_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--model" => {
+                if let Some(val) = args.get(i + 1) {
+                    model_profile = val.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-attempts" => {
+                if let Some(val) = args.get(i + 1) {
+                    max_attempts = match val.parse::<usize>() {
+                        Ok(n) if n >= 1 => n,
+                        _ => {
+                            eprintln!("Invalid `--max-attempts` value `{val}` (must be >= 1)");
+                            return ExitCode::from(2);
+                        }
+                    };
                     i += 2;
                     continue;
                 }
@@ -98,6 +139,24 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if cmd == "goal" {
+        let Some(goal_text) = file_arg else {
+            eprintln!("Missing `<goal>` prompt string for `aule goal`");
+            print_usage();
+            return ExitCode::from(2);
+        };
+        return cmd_goal(
+            goal_text,
+            workspace,
+            grants,
+            model_profile,
+            max_attempts,
+            transactional,
+            save_dir,
+            format,
+        );
     }
 
     let Some(path) = file_arg else {
@@ -618,6 +677,89 @@ fn cmd_fmt(path: &str, src: &str, check_only: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_goal(
+    goal: String,
+    workspace: Option<String>,
+    grants: Vec<String>,
+    model_profile: String,
+    max_attempts: usize,
+    transactional: bool,
+    save_dir: Option<String>,
+    format: OutputFormat,
+) -> ExitCode {
+    let mut policy = CapabilityPolicy::new();
+    for g in &grants {
+        if let Err(e) = policy.add_grant_str(g) {
+            let err = JsonValue::object([
+                ("ok", JsonValue::Bool(false)),
+                ("error", JsonValue::from(e)),
+            ]);
+            println!("{}", err.to_pretty_string());
+            return ExitCode::from(2);
+        }
+    }
+
+    let report = run_goal(GoalConfig {
+        goal,
+        workspace: workspace.map(PathBuf::from),
+        policy,
+        llm: LlmConfig::from_env(),
+        model_profile,
+        max_attempts,
+        transactional,
+        save_dir: save_dir.map(PathBuf::from),
+    });
+
+    match format {
+        OutputFormat::Json => println!("{}", report.to_json().to_pretty_string()),
+        OutputFormat::Pretty => {
+            let status = if report.ok { "GOAL OK" } else { "GOAL FAILED" };
+            println!(
+                "[{status}] {} ({} attempt(s), {} total tokens)",
+                report.goal,
+                report.attempts.len(),
+                report.total_tokens
+            );
+            for a in &report.attempts {
+                let mark = if a.passed { "PASS" } else { "RETRY" };
+                println!(
+                    "  attempt #{}: [{mark}] gate={} module=`{}` tokens={}",
+                    a.attempt, a.gate_reached, a.module_name, a.tokens_used
+                );
+            }
+            if let Some(val) = &report.final_value {
+                println!("  result: {}", val.to_compact_string());
+            }
+            for tx in &report.transactions {
+                let state = if tx.committed { "COMMITTED" } else { "ROLLED BACK" };
+                println!(
+                    "  tx [{state}] ({}) {} (writes={}, removes={})",
+                    tx.mode,
+                    tx.root.display(),
+                    tx.written_files.len(),
+                    tx.removed_files.len()
+                );
+            }
+            if let Some(p) = &report.saved_module_path {
+                println!("  forged module: {p}");
+            }
+            if let Some(p) = &report.saved_trace_path {
+                println!("  replay trace:  {p}");
+            }
+            if let Some(err) = &report.error {
+                println!("  error: {err}");
+            }
+        }
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "Aule v0.1 — AI-Native Autonomous Harness & Language\n\n\
@@ -627,6 +769,7 @@ fn print_usage() {
          \taule inspect <file.aule> [--json | --pretty]\n\
          \taule fmt     <file.aule> [--check]\n\
          \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--json | --pretty]\n\
-         \taule replay  <file.aule> --trace <trace.json> [--json | --pretty]"
+         \taule replay  <file.aule> --trace <trace.json> [--json | --pretty]\n\
+         \taule goal    \"<goal>\" [--workspace <dir>] [--grant <cap>...] [--model reason|fast] [--max-attempts N] [--save-dir <dir>] [--no-tx] [--json | --pretty]"
     );
 }

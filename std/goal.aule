@@ -1,0 +1,62 @@
+// Standard Aule Bootstrap Meta-Harness (self-forging verification workflow).
+// Demonstrates expressing a self-repairing forge loop directly in Aule.
+
+type ForgedCandidate {
+  name: String,
+  source: String,
+}
+
+workflow bootstrap_forge(goal: String, root: Path) -> Result<ForgeArtifact, String>
+  requires [fs.read(root), llm.call("reason"), forge.compile]
+  budget   { steps: 300_000, mem: 32MB, llm_calls: 5, tokens: 40_000, time: 120s }
+  ensures  |art| art.passed_tests >= 1
+{
+  let files = fs.glob(root, "**/*")?;
+  let mut feedback = "";
+  let mut verified: Option<ForgeArtifact> = None;
+
+  loop max 4 {
+    let candidate: ForgedCandidate = infer {
+      model: "reason",
+      system: "Generate a valid, tested Aule v0.1 module with only fs.read(root) capability.",
+      prompt: "Goal: " + goal + "\nDiagnostics from previous attempt: " + feedback,
+      input: files,
+      output: ForgedCandidate,
+      retries: 1,
+    }?;
+
+    let forged = forge {
+      name: candidate.name,
+      source: candidate.source,
+      grant: [fs.read(root)],
+      require_tests: true,
+    };
+
+    match forged {
+      Ok(artifact) => {
+        verified = Some(artifact);
+        break;
+      },
+      Err(diag_json) => {
+        feedback = diag_json;
+      },
+    }
+  }
+
+  return match verified {
+    Some(art) => Ok(art),
+    None => Err("Bootstrap forge exhausted attempts. Last diagnostics: " + feedback),
+  };
+}
+
+test "bootstrap_forge compiles and tests read-only child module" {
+  mock fs.glob("/repo", "**/*") => Ok([Path("/repo/README.md")]);
+  mock llm.call("reason") => Ok(ForgedCandidate {
+    name: "doc_counter",
+    source: "tool count_md(root: Path) -> Result<Int, String> requires [fs.read(root)] budget { steps: 10000 } { let xs = fs.glob(root, \"**/*.md\")?; return Ok(xs.len()); } test \"counts\" { mock fs.glob(\"/r\", \"**/*.md\") => Ok([Path(\"/r/a.md\")]); let n = count_md(Path(\"/r\"))?; assert(n == 1); }",
+  });
+
+  let art = bootstrap_forge("count markdown files", Path("/repo"))?;
+  assert(art.name == "doc_counter");
+  assert(art.passed_tests == 1);
+}

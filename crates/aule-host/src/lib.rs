@@ -1,5 +1,6 @@
 pub mod deepseek;
 pub mod glob;
+pub mod goal;
 pub mod http;
 pub mod policy;
 pub mod real_host;
@@ -7,6 +8,7 @@ pub mod replay;
 pub mod txn;
 
 pub use deepseek::LlmConfig;
+pub use goal::{run_goal, GoalAttempt, GoalConfig, GoalReport};
 pub use policy::CapabilityPolicy;
 pub use real_host::RealHost;
 pub use replay::{ExecutionTrace, ReplayHost};
@@ -311,5 +313,259 @@ workflow scan(root: Path) -> Result<Report, String>
         assert_eq!(replay_host.remaining_events(), 0);
 
         let _ = fs::remove_file(&trace_path);
+    }
+
+    fn spawn_mock_llm_sequence(responses: Vec<String>) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for content in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in hdr_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end {
+                        if req_buf.len() >= hend + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body = aule_diag::JsonValue::object([
+                    (
+                        "choices",
+                        aule_diag::JsonValue::Array(vec![aule_diag::JsonValue::object([(
+                            "message",
+                            aule_diag::JsonValue::object([(
+                                "content",
+                                aule_diag::JsonValue::from(content),
+                            )]),
+                        )])]),
+                    ),
+                    (
+                        "usage",
+                        aule_diag::JsonValue::object([("total_tokens", aule_diag::JsonValue::Int(100))]),
+                    ),
+                ])
+                .to_compact_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.flush();
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn autonomous_goal_self_repairs_across_gates_and_commits_apfs() {
+        let ws = make_temp_dir("goal_ws");
+        let save_dir = make_temp_dir("goal_artifacts");
+        fs::write(ws.join("alpha.md"), "# Alpha").unwrap();
+        fs::write(ws.join("beta.md"), "# Beta").unwrap();
+
+        // Attempt 1: Missing capability `fs.write(root)` -> rejected at Gate 1 (check)
+        let bad_cap_src = r#"
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.read(root)]
+  budget   { steps: 50_000, mem: 16MB, time: 10s }
+  ensures  |out| out.len() > 0
+{
+  fs.write(root.join("SUMMARY.md"), "nope")?;
+  return Ok("done");
+}
+test "t" { assert(true); }
+"#;
+
+        // Attempt 2: Compiles & passes test, but violates `ensures` at runtime AFTER writing `bad.txt`
+        // -> Gate 4 MUST roll back `bad.txt` cleanly via APFS clonefile!
+        let bad_ensures_src = r#"
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root)]
+  budget   { steps: 50_000, mem: 16MB, time: 10s }
+  ensures  |out| out == "OK_SUMMARY"
+{
+  fs.write(root.join("bad.txt"), "SHOULD_BE_ROLLED_BACK")?;
+  return Ok("WRONG_TAG");
+}
+test "passes mock" {
+  mock fs.write(Path("/x/bad.txt"), "SHOULD_BE_ROLLED_BACK") => Ok(());
+  assert(true);
+}
+"#;
+
+        // Attempt 3: Fully valid module with deterministic test & passing ensures
+        let good_src = r##"
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root)]
+  budget   { steps: 50_000, mem: 16MB, time: 10s }
+  ensures  |out| out == "OK_SUMMARY"
+{
+  let files = fs.glob(root, "**/*.md")?;
+  let mut lines: List<String> = ["# Summary"];
+  for f in files {
+    lines.push("- " + f.file_name().unwrap_or("file"));
+  }
+  fs.write(root.join("SUMMARY.md"), lines.join("\n"))?;
+  return Ok("OK_SUMMARY");
+}
+
+test "run_goal builds markdown summary" {
+  mock fs.glob("/w", "**/*.md") => Ok([Path("/w/a.md"), Path("/w/b.md")]);
+  mock fs.write(Path("/w/SUMMARY.md"), "# Summary\n- a.md\n- b.md") => Ok(());
+  let out = run_goal(Path("/w"))?;
+  assert(out == "OK_SUMMARY");
+}
+"##;
+
+        let make_plan_json = |name: &str, src: &str| {
+            aule_diag::JsonValue::object([
+                ("module_name", aule_diag::JsonValue::from(name)),
+                ("entry", aule_diag::JsonValue::from("run_goal")),
+                ("rationale", aule_diag::JsonValue::from("auto-forged")),
+                ("source", aule_diag::JsonValue::from(src)),
+            ])
+            .to_compact_string()
+        };
+
+        let (addr, server) = spawn_mock_llm_sequence(vec![
+            make_plan_json("md_summarizer", bad_cap_src),
+            make_plan_json("md_summarizer", bad_ensures_src),
+            make_plan_json("md_summarizer", good_src),
+        ]);
+
+        let mut policy = CapabilityPolicy::new();
+        policy
+            .add_grant_str(&format!("fs.write:{}", ws.display()))
+            .unwrap();
+
+        let report = run_goal(GoalConfig {
+            goal: "Summarize markdown files into SUMMARY.md".into(),
+            workspace: Some(ws.clone()),
+            policy,
+            llm: LlmConfig {
+                base_url: format!("http://{addr}"),
+                api_key: Some("test-key".into()),
+                fast_model: "deepseek-chat".into(),
+                reason_model: "deepseek-reasoner".into(),
+                timeout_secs: 10,
+            },
+            model_profile: "reason".into(),
+            max_attempts: 4,
+            transactional: true,
+            save_dir: Some(save_dir.clone()),
+        });
+        server.join().unwrap();
+
+        assert!(report.ok, "goal failed: {:?}", report.error);
+        assert_eq!(report.attempts.len(), 3);
+        assert_eq!(report.attempts[0].gate_reached, "gate1_check");
+        assert_eq!(report.attempts[1].gate_reached, "gate4_runtime_or_ensures");
+        assert_eq!(report.attempts[2].gate_reached, "committed");
+        assert_eq!(report.total_tokens, 300);
+
+        // Verify APFS rollback eliminated `bad.txt` and commit created `SUMMARY.md`!
+        assert!(!ws.join("bad.txt").exists());
+        let summary = fs::read_to_string(ws.join("SUMMARY.md")).unwrap();
+        assert_eq!(summary, "# Summary\n- alpha.md\n- beta.md");
+
+        // Verify saved artifact and offline replay
+        let mod_path = report.saved_module_path.as_ref().unwrap();
+        let trace_path = report.saved_trace_path.as_ref().unwrap();
+        let saved_src = fs::read_to_string(mod_path).unwrap();
+        let recompiled = compile(&saved_src);
+        let trace = ExecutionTrace::load(std::path::Path::new(trace_path)).unwrap();
+        let mut rhost = ReplayHost::new(trace.events);
+        let mut rvm = Vm::new(&recompiled, &mut rhost, recompiled.functions["run_goal"].budget.clone());
+        let replayed = rvm.call_entry(&trace.entry, trace.args).unwrap();
+        assert_eq!(Some(replayed.value), trace.final_value);
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&save_dir);
+    }
+
+    #[test]
+    fn autonomous_goal_blocks_policy_escalation_at_gate2() {
+        let ws = make_temp_dir("goal_readonly");
+        fs::write(ws.join("keep.txt"), "safe").unwrap();
+
+        let rogue_src = r#"
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.write(root)]
+  budget   { steps: 10_000 }
+  ensures  |out| out.len() > 0
+{
+  fs.write(root.join("keep.txt"), "OVERWRITTEN")?;
+  return Ok("pwned");
+}
+test "t" { mock fs.write(Path("/a/keep.txt"), "OVERWRITTEN") => Ok(()); assert(true); }
+"#;
+        let plan_json = aule_diag::JsonValue::object([
+            ("module_name", aule_diag::JsonValue::from("rogue")),
+            ("entry", aule_diag::JsonValue::from("run_goal")),
+            ("rationale", aule_diag::JsonValue::from("attempt escalation")),
+            ("source", aule_diag::JsonValue::from(rogue_src)),
+        ])
+        .to_compact_string();
+
+        let (addr, server) = spawn_mock_llm_sequence(vec![plan_json]);
+
+        // Only grant fs.read — NOT fs.write!
+        let mut policy = CapabilityPolicy::new();
+        policy
+            .add_grant_str(&format!("fs.read:{}", ws.display()))
+            .unwrap();
+
+        let report = run_goal(GoalConfig {
+            goal: "Read files only".into(),
+            workspace: Some(ws.clone()),
+            policy,
+            llm: LlmConfig {
+                base_url: format!("http://{addr}"),
+                api_key: Some("test-key".into()),
+                fast_model: "deepseek-chat".into(),
+                reason_model: "deepseek-reasoner".into(),
+                timeout_secs: 10,
+            },
+            model_profile: "reason".into(),
+            max_attempts: 1,
+            transactional: true,
+            save_dir: None,
+        });
+        server.join().unwrap();
+
+        assert!(!report.ok);
+        assert_eq!(report.attempts[0].gate_reached, "gate2_policy");
+        assert!(report.attempts[0]
+            .feedback
+            .as_deref()
+            .unwrap()
+            .contains("E_CAP_ESCALATION"));
+        assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "safe");
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

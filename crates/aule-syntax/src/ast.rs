@@ -230,7 +230,7 @@ pub enum PatternKind {
     Variant {
         enum_name: Option<String>,
         variant: String,
-        binding: Option<String>,
+        inner: Option<Box<Pattern>>,
     },
 }
 
@@ -318,5 +318,6 @@ pub enum ExprKind {
         grant: Vec<CapExpr>,
         require_tests: Option<Box<Expr>>,
     },
+    Return(Option<Box<Expr>>),
     Block(Block),
 }

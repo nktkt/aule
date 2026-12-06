@@ -434,6 +434,10 @@ fn fmt_expr(expr: &Expr, indent: usize) -> String {
             out.push_str(&format!("{pad}}}"));
             out
         }
+        ExprKind::Return(val) => match val {
+            Some(v) => format!("return {}", fmt_expr(v, indent)),
+            None => "return".into(),
+        },
         ExprKind::Block(b) => {
             let mut f = Formatter {
                 out: String::new(),
@@ -466,15 +470,15 @@ fn fmt_pattern(pat: &Pattern) -> String {
         PatternKind::Variant {
             enum_name,
             variant,
-            binding,
+            inner,
         } => {
             let head = if let Some(e) = enum_name {
                 format!("{e}::{variant}")
             } else {
                 variant.clone()
             };
-            if let Some(b) = binding {
-                format!("{head}({b})")
+            if let Some(sub) = inner {
+                format!("{head}({})", fmt_pattern(sub))
             } else {
                 head
             }

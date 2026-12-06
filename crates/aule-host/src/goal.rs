@@ -85,6 +85,9 @@ impl GoalReport {
         if let Some(n) = &self.forged_module_name {
             map.insert("forged_module_name".into(), JsonValue::from(n.clone()));
         }
+        if let Some(s) = &self.forged_source {
+            map.insert("forged_source".into(), JsonValue::from(s.clone()));
+        }
         if let Some(v) = &self.final_value {
             map.insert("final_value".into(), v.clone());
         }
@@ -166,10 +169,11 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
          1. Define the entry workflow with exact signature:\n\
             `{entry_signature}`\n\
          2. Only declare capabilities in `requires [...]` that are within the granted policy: [{granted_str}]\n\
-         3. Include an explicit `budget {{ ... }}` block and an `ensures |out| ...` postcondition on `run_goal`.\n\
-         4. Include at least one `test \"...\" {{ ... }}` block that deterministically tests your logic using `mock` and `assert`.\n\
-         5. Never use `while` loops; use `for x in list` or `loop max N`.\n\
-         6. You may reuse verified toolbox modules listed in `available_toolbox` via top-level `use <name>;` declarations.\n\
+         3. CRITICAL: `ensures |out| ...` receives the UNWRAPPED `Ok` payload (`String`), NOT `Result<String, String>`! Write e.g. `ensures |out| out.len() > 0` — NEVER call `out.is_ok()` or match `Ok`/`Err` inside `ensures`.\n\
+         4. CRITICAL: Do NOT write `use std;`. All builtins (`fs.*`, `json.*`, `int_to_string`, etc.) are automatically in scope. Only `use <name>;` modules listed in `available_toolbox`.\n\
+         5. Set generous VM instruction budgets: e.g. `budget {{ steps: 200_000, mem: 32MB, time: 60s }}` (plus `llm_calls: 3, tokens: 20_000` if using `infer`). `steps` counts VM bytecode instructions, NOT source lines.\n\
+         6. Include at least one `test \"...\" {{ ... }}` block that deterministically tests your logic using `mock` (returning `Ok(())` for `fs.write`) and `assert`.\n\
+         7. Never use `while` loops; use `for x in list` or `loop max N`.\n\
          \n\
          AULE v0.1 COMPACT SPECIFICATION:\n\
          {SPEC_COMPACT}"

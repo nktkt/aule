@@ -176,7 +176,7 @@ pub fn compile_module(checked: &CheckedModule) -> CompiledModule {
                     fc.param_names.push(p.name.clone());
                     fc.alloc_local(&p.name);
                 }
-                fc.compile_block(&f.body);
+                fc.compile_fn_body(&f.body, sig.ret != Type::Unit);
                 // Implicit unit return fallback
                 fc.chunk.emit(Op::PushConst(Value::Unit), f.body.span.clone());
                 fc.chunk.emit(Op::Return, f.body.span.clone());
@@ -286,6 +286,23 @@ impl<'a> FnCompiler<'a> {
     fn compile_block(&mut self, block: &Block) {
         self.scopes.push(HashMap::new());
         for stmt in &block.stmts {
+            self.compile_stmt(stmt);
+        }
+        self.scopes.pop();
+    }
+
+    fn compile_fn_body(&mut self, block: &Block, returns_value: bool) {
+        self.scopes.push(HashMap::new());
+        let len = block.stmts.len();
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            let is_last = idx + 1 == len;
+            if is_last && returns_value {
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    self.compile_expr(expr);
+                    self.chunk.emit(Op::Return, expr.span.clone());
+                    continue;
+                }
+            }
             self.compile_stmt(stmt);
         }
         self.scopes.pop();
@@ -510,7 +527,9 @@ impl<'a> FnCompiler<'a> {
                 self.chunk.emit(Op::PushConst(Value::Unit), expr.span.clone());
             }
             ExprKind::Ident(name) => {
-                if name == "None" {
+                if name == "Unit" {
+                    self.chunk.emit(Op::PushConst(Value::Unit), expr.span.clone());
+                } else if name == "None" {
                     self.chunk.emit(Op::MakeNone, expr.span.clone());
                 } else {
                     let slot = self.resolve_local(name).expect("checked variable");
@@ -635,70 +654,12 @@ impl<'a> FnCompiler<'a> {
                 let mut end_jumps = Vec::new();
                 for arm in arms {
                     self.scopes.push(HashMap::new());
-                    let mut fail_jump = None;
-                    match &arm.pattern.kind {
-                        PatternKind::Wildcard => {}
-                        PatternKind::Ident(b) => {
-                            self.chunk.emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                            let slot = self.alloc_local(b);
-                            self.chunk.emit(Op::StoreLocal(slot), arm.pattern.span.clone());
-                        }
-                        PatternKind::Int(v) => {
-                            self.chunk.emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                            self.chunk
-                                .emit(Op::PushConst(Value::Int(*v)), arm.pattern.span.clone());
-                            self.chunk.emit(Op::Eq, arm.pattern.span.clone());
-                            fail_jump =
-                                Some(self.chunk.emit(Op::JumpIfFalse(0), arm.pattern.span.clone()));
-                        }
-                        PatternKind::Bool(b) => {
-                            self.chunk.emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                            self.chunk
-                                .emit(Op::PushConst(Value::Bool(*b)), arm.pattern.span.clone());
-                            self.chunk.emit(Op::Eq, arm.pattern.span.clone());
-                            fail_jump =
-                                Some(self.chunk.emit(Op::JumpIfFalse(0), arm.pattern.span.clone()));
-                        }
-                        PatternKind::String(s) => {
-                            self.chunk.emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                            self.chunk.emit(
-                                Op::PushConst(Value::String(s.clone())),
-                                arm.pattern.span.clone(),
-                            );
-                            self.chunk.emit(Op::Eq, arm.pattern.span.clone());
-                            fail_jump =
-                                Some(self.chunk.emit(Op::JumpIfFalse(0), arm.pattern.span.clone()));
-                        }
-                        PatternKind::Variant {
-                            enum_name,
-                            variant,
-                            binding,
-                        } => {
-                            self.chunk.emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                            self.chunk.emit(
-                                Op::CheckVariant {
-                                    enum_name: enum_name.clone(),
-                                    variant: variant.clone(),
-                                },
-                                arm.pattern.span.clone(),
-                            );
-                            fail_jump =
-                                Some(self.chunk.emit(Op::JumpIfFalse(0), arm.pattern.span.clone()));
-                            if let Some(b) = binding {
-                                self.chunk
-                                    .emit(Op::LoadLocal(scr_slot), arm.pattern.span.clone());
-                                self.chunk
-                                    .emit(Op::UnwrapVariantPayload, arm.pattern.span.clone());
-                                let slot = self.alloc_local(b);
-                                self.chunk.emit(Op::StoreLocal(slot), arm.pattern.span.clone());
-                            }
-                        }
-                    }
-
+                    let mut fail_jumps = Vec::new();
+                    self.compile_pattern(&arm.pattern, scr_slot, &mut fail_jumps);
                     self.compile_expr(&arm.body);
                     end_jumps.push(self.chunk.emit(Op::Jump(0), arm.body.span.clone()));
-                    if let Some(fj) = fail_jump {
-                        let next_arm = self.chunk.ops.len();
+                    let next_arm = self.chunk.ops.len();
+                    for fj in fail_jumps {
                         self.chunk.patch(fj, next_arm);
                     }
                     self.scopes.pop();
@@ -771,9 +732,71 @@ impl<'a> FnCompiler<'a> {
                 );
             }
             ExprKind::Call { callee, args } => self.compile_call(callee, args, &expr.span),
+            ExprKind::Return(opt_val) => {
+                if let Some(v) = opt_val {
+                    self.compile_expr(v);
+                } else {
+                    self.chunk.emit(Op::PushConst(Value::Unit), expr.span.clone());
+                }
+                self.chunk.emit(Op::Return, expr.span.clone());
+            }
             ExprKind::Block(b) => {
                 self.compile_block(b);
                 self.chunk.emit(Op::PushConst(Value::Unit), b.span.clone());
+            }
+        }
+    }
+
+    fn compile_pattern(&mut self, pat: &Pattern, val_slot: usize, fail_jumps: &mut Vec<usize>) {
+        match &pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Ident(b) => {
+                self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                let slot = self.alloc_local(b);
+                self.chunk.emit(Op::StoreLocal(slot), pat.span.clone());
+            }
+            PatternKind::Int(v) => {
+                self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                self.chunk
+                    .emit(Op::PushConst(Value::Int(*v)), pat.span.clone());
+                self.chunk.emit(Op::Eq, pat.span.clone());
+                fail_jumps.push(self.chunk.emit(Op::JumpIfFalse(0), pat.span.clone()));
+            }
+            PatternKind::Bool(b) => {
+                self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                self.chunk
+                    .emit(Op::PushConst(Value::Bool(*b)), pat.span.clone());
+                self.chunk.emit(Op::Eq, pat.span.clone());
+                fail_jumps.push(self.chunk.emit(Op::JumpIfFalse(0), pat.span.clone()));
+            }
+            PatternKind::String(s) => {
+                self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                self.chunk
+                    .emit(Op::PushConst(Value::String(s.clone())), pat.span.clone());
+                self.chunk.emit(Op::Eq, pat.span.clone());
+                fail_jumps.push(self.chunk.emit(Op::JumpIfFalse(0), pat.span.clone()));
+            }
+            PatternKind::Variant {
+                enum_name,
+                variant,
+                inner,
+            } => {
+                self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                self.chunk.emit(
+                    Op::CheckVariant {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                    },
+                    pat.span.clone(),
+                );
+                fail_jumps.push(self.chunk.emit(Op::JumpIfFalse(0), pat.span.clone()));
+                if let Some(sub) = inner {
+                    self.chunk.emit(Op::LoadLocal(val_slot), pat.span.clone());
+                    self.chunk.emit(Op::UnwrapVariantPayload, pat.span.clone());
+                    let sub_slot = self.alloc_temp("pat_sub");
+                    self.chunk.emit(Op::StoreLocal(sub_slot), pat.span.clone());
+                    self.compile_pattern(sub, sub_slot, fail_jumps);
+                }
             }
         }
     }

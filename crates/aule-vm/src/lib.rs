@@ -215,6 +215,53 @@ test "llm call budget stops excess calls" {
     }
 
     #[test]
+    fn nested_patterns_tail_expr_return_and_unit_value_work() {
+        let src = r#"
+enum Priority {
+  Urgent,
+  Fixme,
+  Todo,
+}
+
+pure fn classify(line: String) -> Option<Priority> {
+  if line.contains("URGENT") { return Some(Priority::Urgent); }
+  if line.contains("FIXME") { return Some(Priority::Fixme); }
+  if line.contains("TODO") { return Some(Priority::Todo); }
+  None
+}
+
+pure fn weight(opt: Option<Priority>) -> Int {
+  match opt {
+    Some(Priority::Urgent) => return 10,
+    Some(Priority::Fixme) => 5,
+    Some(Priority::Todo) => 1,
+    None => 0,
+  }
+}
+
+tool write_dummy(p: Path) -> Result<Unit, String>
+  requires [fs.write(p)]
+  budget { steps: 10_000 }
+{
+  fs.write(p, "hi")?;
+  Ok(Unit)
+}
+
+test "nested option enum pattern + tail return + Unit literal" {
+  assert(weight(classify("URGENT fix")) == 10);
+  assert(weight(classify("FIXME bug")) == 5);
+  assert(weight(classify("TODO later")) == 1);
+  assert(weight(classify("plain")) == 0);
+  mock fs.write(Path("/a"), "hi") => Ok(Unit);
+  let _ = write_dummy(Path("/a"))?;
+  assert(true);
+}
+"#;
+        let report = compile_and_test(src);
+        assert!(report.ok, "nested pattern test failed: {:?}", report.cases);
+    }
+
+    #[test]
     fn enum_match_and_list_push_work() {
         let src = r#"
 enum TaskState {

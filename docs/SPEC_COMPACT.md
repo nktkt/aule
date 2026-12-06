@@ -3,7 +3,7 @@
 Aule is a strict, capability-safe, resource-bounded language for autonomous AI harnesses and local tools.
 
 ## 1. Top-Level Declarations (Only 6 Kinds)
-0. `use module_name;` — Import verified declarations (`type`, `enum`, `pure fn`, `tool`, `workflow`) from a sibling `.aule` file or `~/.aule/toolbox/`.
+0. `use module_name;` — Import verified declarations from `available_toolbox` or a sibling `.aule` file. **NEVER write `use std;`** (all builtins `fs.*`, `json.*`, `int_to_string`, etc. are already in scope).
 1. `type Name { field: Type, ... }` — Record type (maps 1:1 to JSON Schema for `infer`).
 2. `enum Name { UnitVariant, DataVariant(Type), ... }` — Tagged enum.
 3. `pure fn name(p: Type, ...) -> RetType { ... }` — Pure deterministic function. NO `requires`, NO `budget`, NO host calls, NO `infer`/`forge`.
@@ -43,8 +43,9 @@ Aule is a strict, capability-safe, resource-bounded language for autonomous AI h
 - `macos.keychain(service)` — Read `Secret<String>` from macOS Keychain
 - `macos.clipboard_read` / `macos.clipboard_write` — Read/write macOS clipboard
 
-## 5. Budgets (`budget { ... }` — Mandatory on `tool` and `workflow`)
-Keys: `steps` (`Int`), `mem` (`BytesSize`, e.g. `16MB`), `time` (`Duration`, e.g. `60s`), `llm_calls` (`Int`, `workflow` only), `tokens` (`Int`).
+## 5. Budgets & Postconditions (`budget` & `ensures`)
+- `budget { ... }` is **mandatory** on `tool` and `workflow`. Keys: `steps` (`Int` — counts VM bytecode instructions; use `50_000`–`500_000`, NOT line count), `mem` (`BytesSize`, e.g. `16MB`), `time` (`Duration`, e.g. `60s`), `llm_calls` (`Int`, `workflow` only), `tokens` (`Int`).
+- `ensures |out| <bool_expr>`: For functions returning `Result<T, E>`, `out` is **already unwrapped to `T`** (NOT `Result`). Example: on `-> Result<String, String>`, write `ensures |out| out.len() > 0` (NEVER `out.is_ok()`).
 
 ## 6. Host & Builtin Functions
 - `fs.read(path: Path) -> Result<String, String>`
@@ -82,7 +83,11 @@ let out: Report = infer {
   output: Report,             // target Aule type (auto JSON Schema)
   retries: 2,
 }?;
+```
+- **Mocking `infer` in tests**: ALWAYS write `mock llm.call("fast") => Ok(Report { ... });` (NEVER `mock infer { ... }`).
+- **Wildcard mocks**: Empty parens match any arguments, e.g. `mock fs.write() => Ok(());`.
 
+```rust
 let art: ForgeArtifact = forge {
   name: "my_tool",
   source: generated_source,
@@ -91,12 +96,43 @@ let art: ForgeArtifact = forge {
 }?;
 ```
 
-## 8. Built-in Testing
+## 8. Complete Working Example (Reference Pattern)
 ```rust
-test "deterministic check" {
-  mock fs.glob("/repo", "**/*.md") => Ok([Path("/repo/README.md")]);
-  mock llm.call("fast") => Ok(Report { ... });
-  let r = my_workflow(Path("/repo"))?;
-  assert(r.count > 0, "expected positive count");
+enum Level { Info, Error }
+
+pure fn classify(line: String) -> Option<Level> {
+  if line.contains("ERROR") { return Some(Level::Error); }
+  if line.contains("INFO") { return Some(Level::Info); }
+  return None;
+}
+
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root)]
+  budget   { steps: 200_000, mem: 32MB, time: 60s }
+  ensures  |out| out.len() > 0
+{
+  let files = fs.glob(root, "**/*.log")?;
+  let mut errs = 0;
+  for f in files {
+    let text = fs.read(f)?;
+    for line in text.split("\n") {
+      match classify(line) {
+        Some(Level::Error) => { errs = errs + 1; },
+        Some(Level::Info) => {},
+        None => {},
+      }
+    }
+  }
+  let summary = "errors=" + int_to_string(errs);
+  fs.write(root.join("OUT.txt"), summary)?;
+  return Ok(summary);
+}
+
+test "run_goal counts errors deterministically" {
+  mock fs.glob(Path("/w"), "**/*.log") => Ok([Path("/w/a.log")]);
+  mock fs.read(Path("/w/a.log")) => Ok("INFO ok\nERROR boom");
+  mock fs.write(Path("/w/OUT.txt"), "errors=1") => Ok(());
+  let out = run_goal(Path("/w"))?;
+  assert(out == "errors=1");
 }
 ```

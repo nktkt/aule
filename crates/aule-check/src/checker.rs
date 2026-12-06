@@ -41,6 +41,7 @@ struct FnContext {
     declared_caps: Vec<CapSpec>,
     in_test: bool,
     in_loop: bool,
+    in_ensures: bool,
 }
 
 struct Checker<'a> {
@@ -454,6 +455,7 @@ impl<'a> Checker<'a> {
             declared_caps: sig.requires.clone(),
             in_test: false,
             in_loop: false,
+            in_ensures: false,
         };
 
         // Check ensures clause (evaluated in pure mode against unwrapped return value)
@@ -479,6 +481,7 @@ impl<'a> Checker<'a> {
                 declared_caps: Vec::new(),
                 in_test: false,
                 in_loop: false,
+                in_ensures: true,
             };
             let ty = self.check_expr(&ens.expr, Some(&Type::Bool), &mut ens_scopes, &ens_ctx);
             if !ty.is_compatible(&Type::Bool) {
@@ -494,7 +497,7 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let returns = self.check_block(&f.body, &mut scopes, &ctx);
+        let returns = self.check_fn_body(&f.body, &mut scopes, &ctx);
         if sig.ret != Type::Unit && sig.ret != Type::Error && !returns {
             self.diags.push(
                 Diagnostic::error(
@@ -505,9 +508,37 @@ impl<'a> Checker<'a> {
                         f.name, sig.ret
                     ),
                 )
-                .with_hint("Add an explicit `return ...;` statement."),
+                .with_hint("End the function with `return <expr>;` on all control-flow paths."),
             );
         }
+    }
+
+    fn check_fn_body(
+        &mut self,
+        block: &Block,
+        scopes: &mut Vec<BTreeMap<String, LocalVar>>,
+        ctx: &FnContext,
+    ) -> bool {
+        scopes.push(BTreeMap::new());
+        let mut definitely_returns = false;
+        let len = block.stmts.len();
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            let is_last = idx + 1 == len;
+            if is_last && !definitely_returns && ctx.ret_type != Type::Unit {
+                if let StmtKind::Expr(expr) = &stmt.kind {
+                    let ty = self.check_expr(expr, Some(&ctx.ret_type), scopes, ctx);
+                    if ctx.ret_type.is_compatible(&ty) {
+                        definitely_returns = true;
+                        continue;
+                    }
+                }
+            }
+            if self.check_stmt(stmt, scopes, ctx) {
+                definitely_returns = true;
+            }
+        }
+        scopes.pop();
+        definitely_returns
     }
 
     fn check_test(&mut self, t: &TestDecl) {
@@ -586,6 +617,7 @@ impl<'a> Checker<'a> {
             ],
             in_test: true,
             in_loop: false,
+            in_ensures: false,
         };
         self.check_block(&t.body, &mut scopes, &ctx);
     }
@@ -884,6 +916,9 @@ impl<'a> Checker<'a> {
             ExprKind::DurationMs(_) => Type::Duration,
             ExprKind::Unit => Type::Unit,
             ExprKind::Ident(name) => {
+                if name == "Unit" {
+                    return Type::Unit;
+                }
                 if name == "None" {
                     return match expected {
                         Some(Type::Option(inner)) => Type::Option(inner.clone()),
@@ -1508,6 +1543,27 @@ impl<'a> Checker<'a> {
                 )
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args, expected, &expr.span, scopes, ctx),
+            ExprKind::Return(opt_val) => {
+                let ret_ty = match opt_val {
+                    Some(v) => self.check_expr(v, Some(&ctx.ret_type), scopes, ctx),
+                    None => Type::Unit,
+                };
+                if !ctx.ret_type.is_compatible(&ret_ty) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            ErrorCode::TypeMismatch,
+                            expr.span.clone(),
+                            format!(
+                                "Return type mismatch in `{}`: expected `{}`, found `{ret_ty}`",
+                                ctx.name, ctx.ret_type
+                            ),
+                        )
+                        .with_expected(ctx.ret_type.to_string())
+                        .with_found(ret_ty.to_string()),
+                    );
+                }
+                Type::Unknown
+            }
             ExprKind::Block(block) => {
                 self.check_block(block, scopes, ctx);
                 Type::Unit
@@ -2335,24 +2391,28 @@ impl<'a> Checker<'a> {
                     Type::String
                 }
                 _ => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            ErrorCode::UnknownIdent,
-                            span.clone(),
-                            format!("Unknown method `.{method}` on `String`"),
-                        )
-                        .with_available(vec![
-                            "len".into(),
-                            "trim".into(),
-                            "to_lower".into(),
-                            "to_upper".into(),
-                            "contains".into(),
-                            "starts_with".into(),
-                            "ends_with".into(),
-                            "split".into(),
-                            "replace".into(),
-                        ]),
-                    );
+                    let mut diag = Diagnostic::error(
+                        ErrorCode::UnknownIdent,
+                        span.clone(),
+                        format!("Unknown method `.{method}` on `String`"),
+                    )
+                    .with_available(vec![
+                        "len".into(),
+                        "trim".into(),
+                        "to_lower".into(),
+                        "to_upper".into(),
+                        "contains".into(),
+                        "starts_with".into(),
+                        "ends_with".into(),
+                        "split".into(),
+                        "replace".into(),
+                    ]);
+                    if ctx.in_ensures && matches!(method, "is_ok" | "is_err" | "unwrap_or") {
+                        diag = diag.with_hint(
+                            "In `ensures |out| ...`, `out` is ALREADY unwrapped from `Result<T, E>` to `T` (`String`). Assert directly on the String (e.g. `out.len() > 0`), NOT `.is_ok()`.",
+                        );
+                    }
+                    self.diags.push(diag);
                     Type::Error
                 }
             },
@@ -2544,6 +2604,149 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_pattern(
+        &mut self,
+        pat: &Pattern,
+        scr_ty: &Type,
+        scopes: &mut Vec<BTreeMap<String, LocalVar>>,
+        ctx: &FnContext,
+    ) {
+        match &pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Ident(b) => {
+                scopes.last_mut().unwrap().insert(
+                    b.clone(),
+                    LocalVar {
+                        ty: scr_ty.clone(),
+                        mutable: false,
+                    },
+                );
+            }
+            PatternKind::Bool(_) => {
+                if !scr_ty.is_compatible(&Type::Bool) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        pat.span.clone(),
+                        format!("Bool pattern cannot match `{scr_ty}`"),
+                    ));
+                }
+            }
+            PatternKind::Int(_) => {
+                if !scr_ty.is_compatible(&Type::Int) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        pat.span.clone(),
+                        format!("Int pattern cannot match `{scr_ty}`"),
+                    ));
+                }
+            }
+            PatternKind::String(_) => {
+                if !scr_ty.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        pat.span.clone(),
+                        format!("String pattern cannot match `{scr_ty}`"),
+                    ));
+                }
+            }
+            PatternKind::Variant {
+                enum_name,
+                variant,
+                inner,
+            } => match scr_ty {
+                Type::Option(opt_inner) => {
+                    if enum_name.is_some() {
+                        self.diags.push(Diagnostic::error(
+                            ErrorCode::TypeMismatch,
+                            pat.span.clone(),
+                            "Use `Some(...)` or `None` for `Option` patterns",
+                        ));
+                    }
+                    match variant.as_str() {
+                        "Some" => {
+                            if let Some(sub) = inner {
+                                self.check_pattern(sub, opt_inner, scopes, ctx);
+                            }
+                        }
+                        "None" => {}
+                        _ => {
+                            self.diags.push(Diagnostic::error(
+                                ErrorCode::TypeMismatch,
+                                pat.span.clone(),
+                                format!("Unknown `Option` variant `{variant}`"),
+                            ));
+                        }
+                    }
+                }
+                Type::Result(ok, err) => match variant.as_str() {
+                    "Ok" => {
+                        if let Some(sub) = inner {
+                            self.check_pattern(sub, ok, scopes, ctx);
+                        }
+                    }
+                    "Err" => {
+                        if let Some(sub) = inner {
+                            self.check_pattern(sub, err, scopes, ctx);
+                        }
+                    }
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            ErrorCode::TypeMismatch,
+                            pat.span.clone(),
+                            format!("Unknown `Result` variant `{variant}`"),
+                        ));
+                    }
+                },
+                Type::Named(ename) => {
+                    if let Some(pat_en) = enum_name {
+                        if pat_en != ename {
+                            self.diags.push(Diagnostic::error(
+                                ErrorCode::TypeMismatch,
+                                pat.span.clone(),
+                                format!(
+                                    "Pattern enum `{pat_en}` does not match scrutinee type `{ename}`"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(UserTypeDef::Enum(variants)) = self.type_defs.get(ename).cloned() {
+                        match variants.get(variant) {
+                            Some(payload_ty) => {
+                                if let (Some(sub), Some(pty)) = (inner, payload_ty) {
+                                    self.check_pattern(sub, pty, scopes, ctx);
+                                }
+                            }
+                            None => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        ErrorCode::UnknownIdent,
+                                        pat.span.clone(),
+                                        format!("Unknown variant `{variant}` for enum `{ename}`"),
+                                    )
+                                    .with_available(variants.keys().cloned().collect()),
+                                );
+                            }
+                        }
+                    }
+                }
+                Type::Error => {}
+                other => {
+                    let mut diag = Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        pat.span.clone(),
+                        format!("Variant pattern cannot match type `{other}`"),
+                    );
+                    if ctx.in_ensures && matches!(variant.as_str(), "Ok" | "Err") {
+                        diag = diag.with_hint(format!(
+                            "In `ensures |out| ...`, `out` is ALREADY unwrapped from `Result<T, E>` to `{other}`. Do not match `Ok`/`Err`; assert directly on `{other}`."
+                        ));
+                    }
+                    self.diags.push(diag);
+                }
+            },
+        }
+    }
+
     fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -2558,177 +2761,46 @@ impl<'a> Checker<'a> {
 
         let mut has_wildcard = false;
         let mut covered_variants = HashSet::new();
+        let mut covered_some_subvariants = HashSet::new();
         let mut covered_bools = (false, false);
         let mut result_ty = expected.cloned().unwrap_or(Type::Unknown);
 
         for arm in arms {
             scopes.push(BTreeMap::new());
+            self.check_pattern(&arm.pattern, &scr_ty, scopes, ctx);
             match &arm.pattern.kind {
-                PatternKind::Wildcard => has_wildcard = true,
-                PatternKind::Ident(b) => {
-                    has_wildcard = true;
-                    scopes.last_mut().unwrap().insert(
-                        b.clone(),
-                        LocalVar {
-                            ty: scr_ty.clone(),
-                            mutable: false,
-                        },
-                    );
-                }
+                PatternKind::Wildcard | PatternKind::Ident(_) => has_wildcard = true,
                 PatternKind::Bool(b) => {
-                    if !scr_ty.is_compatible(&Type::Bool) {
-                        self.diags.push(Diagnostic::error(
-                            ErrorCode::TypeMismatch,
-                            arm.pattern.span.clone(),
-                            format!("Bool pattern cannot match `{scr_ty}`"),
-                        ));
-                    }
                     if *b {
                         covered_bools.0 = true;
                     } else {
                         covered_bools.1 = true;
                     }
                 }
-                PatternKind::Int(_) => {
-                    if !scr_ty.is_compatible(&Type::Int) {
-                        self.diags.push(Diagnostic::error(
-                            ErrorCode::TypeMismatch,
-                            arm.pattern.span.clone(),
-                            format!("Int pattern cannot match `{scr_ty}`"),
-                        ));
-                    }
-                }
-                PatternKind::String(_) => {
-                    if !scr_ty.is_compatible(&Type::String) {
-                        self.diags.push(Diagnostic::error(
-                            ErrorCode::TypeMismatch,
-                            arm.pattern.span.clone(),
-                            format!("String pattern cannot match `{scr_ty}`"),
-                        ));
-                    }
-                }
-                PatternKind::Variant {
-                    enum_name,
-                    variant,
-                    binding,
-                } => match &scr_ty {
-                    Type::Option(inner) => {
-                        if enum_name.is_some() {
-                            self.diags.push(Diagnostic::error(
-                                ErrorCode::TypeMismatch,
-                                arm.pattern.span.clone(),
-                                "Use `Some(x)` or `None` for `Option` patterns",
-                            ));
-                        }
-                        match variant.as_str() {
-                            "Some" => {
+                PatternKind::Variant { variant, inner, .. } => {
+                    if matches!(&scr_ty, Type::Option(_)) && variant == "Some" {
+                        match inner.as_deref().map(|p| &p.kind) {
+                            None | Some(PatternKind::Wildcard | PatternKind::Ident(_)) => {
                                 covered_variants.insert("Some".to_string());
-                                if let Some(b) = binding {
-                                    scopes.last_mut().unwrap().insert(
-                                        b.clone(),
-                                        LocalVar {
-                                            ty: (**inner).clone(),
-                                            mutable: false,
-                                        },
-                                    );
-                                }
                             }
-                            "None" => {
-                                covered_variants.insert("None".to_string());
+                            Some(PatternKind::Variant {
+                                variant: sub_v,
+                                inner: sub_inner,
+                                ..
+                            }) if matches!(
+                                sub_inner.as_deref().map(|p| &p.kind),
+                                None | Some(PatternKind::Wildcard | PatternKind::Ident(_))
+                            ) =>
+                            {
+                                covered_some_subvariants.insert(sub_v.clone());
                             }
-                            _ => {
-                                self.diags.push(Diagnostic::error(
-                                    ErrorCode::TypeMismatch,
-                                    arm.pattern.span.clone(),
-                                    format!("Unknown `Option` variant `{variant}`"),
-                                ));
-                            }
+                            _ => {}
                         }
+                    } else {
+                        covered_variants.insert(variant.clone());
                     }
-                    Type::Result(ok, err) => match variant.as_str() {
-                        "Ok" => {
-                            covered_variants.insert("Ok".to_string());
-                            if let Some(b) = binding {
-                                scopes.last_mut().unwrap().insert(
-                                    b.clone(),
-                                    LocalVar {
-                                        ty: (**ok).clone(),
-                                        mutable: false,
-                                    },
-                                );
-                            }
-                        }
-                        "Err" => {
-                            covered_variants.insert("Err".to_string());
-                            if let Some(b) = binding {
-                                scopes.last_mut().unwrap().insert(
-                                    b.clone(),
-                                    LocalVar {
-                                        ty: (**err).clone(),
-                                        mutable: false,
-                                    },
-                                );
-                            }
-                        }
-                        _ => {
-                            self.diags.push(Diagnostic::error(
-                                ErrorCode::TypeMismatch,
-                                arm.pattern.span.clone(),
-                                format!("Unknown `Result` variant `{variant}`"),
-                            ));
-                        }
-                    },
-                    Type::Named(ename) => {
-                        if let Some(pat_en) = enum_name {
-                            if pat_en != ename {
-                                self.diags.push(Diagnostic::error(
-                                    ErrorCode::TypeMismatch,
-                                    arm.pattern.span.clone(),
-                                    format!(
-                                        "Pattern enum `{pat_en}` does not match scrutinee type `{ename}`"
-                                    ),
-                                ));
-                            }
-                        }
-                        if let Some(UserTypeDef::Enum(variants)) = self.type_defs.get(ename).cloned()
-                        {
-                            match variants.get(variant) {
-                                Some(payload_ty) => {
-                                    covered_variants.insert(variant.clone());
-                                    if let (Some(b), Some(pty)) = (binding, payload_ty) {
-                                        scopes.last_mut().unwrap().insert(
-                                            b.clone(),
-                                            LocalVar {
-                                                ty: pty.clone(),
-                                                mutable: false,
-                                            },
-                                        );
-                                    }
-                                }
-                                None => {
-                                    self.diags.push(
-                                        Diagnostic::error(
-                                            ErrorCode::UnknownIdent,
-                                            arm.pattern.span.clone(),
-                                            format!(
-                                                "Unknown variant `{variant}` for enum `{ename}`"
-                                            ),
-                                        )
-                                        .with_available(variants.keys().cloned().collect()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Type::Error => {}
-                    other => {
-                        self.diags.push(Diagnostic::error(
-                            ErrorCode::TypeMismatch,
-                            arm.pattern.span.clone(),
-                            format!("Variant pattern cannot match type `{other}`"),
-                        ));
-                    }
-                },
+                }
+                _ => {}
             }
 
             let arm_ty = self.check_expr(&arm.body, Some(&result_ty), scopes, ctx);
@@ -2748,6 +2820,21 @@ impl<'a> Checker<'a> {
                 result_ty = result_ty.unify(&arm_ty);
             }
             scopes.pop();
+        }
+
+        // If scrutinee is Option<Enum> and all enum variants were matched inside `Some(Enum::V)`, count `Some` as covered.
+        if let Type::Option(inner_ty) = &scr_ty {
+            if let Type::Named(ename) = inner_ty.as_ref() {
+                if let Some(UserTypeDef::Enum(variants)) = self.type_defs.get(ename) {
+                    if !variants.is_empty()
+                        && variants
+                            .keys()
+                            .all(|v| covered_some_subvariants.contains(v))
+                    {
+                        covered_variants.insert("Some".to_string());
+                    }
+                }
+            }
         }
 
         // Exhaustiveness check

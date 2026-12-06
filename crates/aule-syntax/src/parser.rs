@@ -694,6 +694,19 @@ impl Parser {
 
     fn parse_mock_stmt(&mut self) -> Option<Stmt> {
         let kw = self.expect(&TokenKind::Mock, "`mock`")?;
+        if matches!(self.peek_kind(), TokenKind::Infer)
+            && self.peek_at(1).is_some_and(|t| t.kind == TokenKind::LBrace)
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    ErrorCode::Parse,
+                    self.span(),
+                    "Cannot mock `infer { ... }` directly; mock the LLM capability instead",
+                )
+                .with_hint("Use `mock llm.call(\"fast\") => Ok(...);` (or `\"reason\"`) inside `test`."),
+            );
+            return None;
+        }
         let (namespace, _) = self.expect_keyword_or_ident_name("mock namespace")?;
         self.expect(&TokenKind::Dot, "`.`")?;
         let (action, _) = self.expect_keyword_or_ident_name("mock action")?;
@@ -1068,6 +1081,23 @@ impl Parser {
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::Infer => self.parse_infer_expr(),
             TokenKind::Forge => self.parse_forge_expr(),
+            TokenKind::Return => {
+                self.advance();
+                let (val, end_span) = if matches!(
+                    self.peek_kind(),
+                    TokenKind::Comma | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+                ) {
+                    (None, tok.span.clone())
+                } else {
+                    let e = self.parse_expr(true)?;
+                    let sp = e.span.clone();
+                    (Some(Box::new(e)), sp)
+                };
+                Some(Expr {
+                    kind: ExprKind::Return(val),
+                    span: tok.span.merge(&end_span),
+                })
+            }
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
                 let span = block.span.clone();
@@ -1226,10 +1256,10 @@ impl Parser {
                 }
                 if self.eat(&TokenKind::ColonColon) {
                     let (variant, vspan) = self.expect_ident("enum variant name")?;
-                    let (binding, end_span) = if self.eat(&TokenKind::LParen) {
-                        let (b, _) = self.expect_ident("binding variable")?;
+                    let (inner, end_span) = if self.eat(&TokenKind::LParen) {
+                        let sub = self.parse_pattern()?;
                         let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                        (Some(b), rp.span)
+                        (Some(Box::new(sub)), rp.span)
                     } else {
                         (None, vspan)
                     };
@@ -1237,17 +1267,17 @@ impl Parser {
                         kind: PatternKind::Variant {
                             enum_name: Some(name),
                             variant,
-                            binding,
+                            inner,
                         },
                         span: tok.span.merge(&end_span),
                     });
                 }
-                // Builtin variants: Ok(v), Err(e), Some(x), None
+                // Builtin variants: Ok(pat), Err(pat), Some(pat), None
                 if matches!(name.as_str(), "Ok" | "Err" | "Some" | "None") {
-                    let (binding, end_span) = if self.eat(&TokenKind::LParen) {
-                        let (b, _) = self.expect_ident("binding variable")?;
+                    let (inner, end_span) = if self.eat(&TokenKind::LParen) {
+                        let sub = self.parse_pattern()?;
                         let rp = self.expect(&TokenKind::RParen, "`)`")?;
-                        (Some(b), rp.span)
+                        (Some(Box::new(sub)), rp.span)
                     } else {
                         (None, tok.span.clone())
                     };
@@ -1255,7 +1285,7 @@ impl Parser {
                         kind: PatternKind::Variant {
                             enum_name: None,
                             variant: name,
-                            binding,
+                            inner,
                         },
                         span: tok.span.merge(&end_span),
                     });

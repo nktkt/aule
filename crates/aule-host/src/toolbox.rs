@@ -383,6 +383,15 @@ impl Toolbox {
                     .into_iter()
                     .map(|e| e.name)
                     .collect();
+                let hint = if matches!(name.as_str(), "std" | "core" | "fs" | "json" | "macos") {
+                    format!(
+                        "Remove `use {name};`. All Aule builtins (`fs.*`, `json.*`, `macos.*`, `int_to_string`, etc.) are automatically in scope."
+                    )
+                } else {
+                    format!(
+                        "Only `use` modules listed in `available_toolbox` or sibling `.aule` files."
+                    )
+                };
                 diags.push(
                     Diagnostic::error(
                         ErrorCode::UnknownIdent,
@@ -393,9 +402,7 @@ impl Toolbox {
                         ),
                     )
                     .with_available(avail)
-                    .with_hint(format!(
-                        "Promote a verified module with `aule toolbox promote <file.aule> --name {name}` or place `{name}.aule` beside this file."
-                    )),
+                    .with_hint(hint),
                 );
                 continue;
             };

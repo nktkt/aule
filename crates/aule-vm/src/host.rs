@@ -183,14 +183,24 @@ impl HostRuntime for MockHost {
             self.record("host", &format!("{namespace}.{action}"), &args, &resp);
             return Ok(resp);
         }
-        Err(Diagnostic::error(
+        let existing_same: Vec<String> = self
+            .rules
+            .iter()
+            .filter(|r| r.namespace == namespace && r.action == action)
+            .map(|r| format!("{namespace}.{action}({:?})", r.args))
+            .collect();
+        let mut diag = Diagnostic::error(
             ErrorCode::MockMissing,
             span.clone(),
             format!("No mock registered for `{namespace}.{action}` with args {args:?}"),
         )
         .with_hint(format!(
-            "Add `mock {namespace}.{action}(...) => ...;` inside your `test` block."
-        )))
+            "Match exact args or use a wildcard mock with empty parens: `mock {namespace}.{action}() => Ok(...);`."
+        ));
+        if !existing_same.is_empty() {
+            diag = diag.with_available(existing_same);
+        }
+        Err(diag)
     }
 
     fn infer(

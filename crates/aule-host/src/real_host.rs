@@ -1,6 +1,7 @@
 use crate::deepseek::{call_deepseek_structured, LlmConfig};
 use crate::glob::glob_files;
 use crate::http::curl_request;
+use crate::kv::TransactionalKvStore;
 use crate::macos;
 use crate::policy::CapabilityPolicy;
 use crate::txn::{TxSummary, WorkspaceTransactions};
@@ -9,11 +10,13 @@ use aule_diag::{Diagnostic, ErrorCode, JsonValue, Span};
 use aule_vm::{ForgeRequest, HostRuntime, InferRequest, JournalEvent, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct RealHost {
     pub policy: CapabilityPolicy,
     pub tx: WorkspaceTransactions,
+    pub kv: TransactionalKvStore,
     pub llm: LlmConfig,
     events: Vec<JournalEvent>,
     seq: u64,
@@ -21,9 +24,23 @@ pub struct RealHost {
 
 impl RealHost {
     pub fn new(policy: CapabilityPolicy, transactional: bool, llm: LlmConfig) -> Self {
+        Self::new_with_state(policy, transactional, llm, None)
+    }
+
+    pub fn new_with_state(
+        policy: CapabilityPolicy,
+        transactional: bool,
+        llm: LlmConfig,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        let kv = match state_dir {
+            Some(dir) => TransactionalKvStore::new(dir),
+            None => TransactionalKvStore::open_default(),
+        };
         Self {
             policy,
             tx: WorkspaceTransactions::new(transactional),
+            kv,
             llm,
             events: Vec::new(),
             seq: 0,
@@ -31,10 +48,13 @@ impl RealHost {
     }
 
     pub fn commit_transactions(&mut self) -> Result<Vec<TxSummary>, String> {
-        self.tx.commit_all()
+        let fs_summaries = self.tx.commit_all()?;
+        self.kv.commit_all()?;
+        Ok(fs_summaries)
     }
 
     pub fn rollback_transactions(&mut self) -> Vec<TxSummary> {
+        let _ = self.kv.rollback_all();
         self.tx.rollback_all()
     }
 
@@ -242,6 +262,46 @@ impl HostRuntime for RealHost {
                 eprintln!("[aule:info] {msg}");
                 self.record("log", "log.info", &args, &Value::Unit, 0);
                 return Ok(Value::Unit);
+            }
+            ("kv", "get") => {
+                let ns = expect_string_arg(&args, 0, span)?;
+                let key = expect_string_arg(&args, 1, span)?;
+                self.policy.check_kv_read(&ns, span)?;
+                match self.kv.get(&ns, &key) {
+                    Ok(opt) => Value::Result(Ok(Box::new(Value::Option(
+                        opt.map(|s| Box::new(Value::String(s))),
+                    )))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("kv", "set") => {
+                let ns = expect_string_arg(&args, 0, span)?;
+                let key = expect_string_arg(&args, 1, span)?;
+                let val = expect_string_arg(&args, 2, span)?;
+                self.policy.check_kv_write(&ns, span)?;
+                match self.kv.set(&ns, &key, val) {
+                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("kv", "delete") => {
+                let ns = expect_string_arg(&args, 0, span)?;
+                let key = expect_string_arg(&args, 1, span)?;
+                self.policy.check_kv_write(&ns, span)?;
+                match self.kv.delete(&ns, &key) {
+                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("kv", "keys") => {
+                let ns = expect_string_arg(&args, 0, span)?;
+                self.policy.check_kv_read(&ns, span)?;
+                match self.kv.keys(&ns) {
+                    Ok(ks) => Value::Result(Ok(Box::new(Value::List(
+                        ks.into_iter().map(Value::String).collect(),
+                    )))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
             }
             ("macos", "notify") => {
                 let title = expect_string_arg(&args, 0, span)?;

@@ -26,6 +26,7 @@ pub struct GoalConfig {
     pub transactional: bool,
     pub save_dir: Option<PathBuf>,
     pub toolbox_dir: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
     pub promote_name: Option<String>,
 }
 
@@ -431,7 +432,12 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
             None => Vec::new(),
         };
         let budget = compiled.functions[&entry].budget.clone();
-        let mut host = RealHost::new(cfg.policy.clone(), cfg.transactional, cfg.llm.clone());
+        let mut host = RealHost::new_with_state(
+            cfg.policy.clone(),
+            cfg.transactional,
+            cfg.llm.clone(),
+            cfg.state_dir.clone(),
+        );
         let mut vm = Vm::new(&compiled, &mut host, budget);
 
         match vm.call_entry(&entry, entry_args.clone()) {
@@ -608,6 +614,18 @@ fn verify_module_against_policy(
                 ("forge", "compile") => policy.forge_compile,
                 ("forge", "promote") => !policy.forge_promote.is_empty(),
                 ("sys", "clock") => policy.sys_clock,
+                ("kv", "read") => match &cap.scope {
+                    CapScope::Literal(ns) => {
+                        policy.kv_read.contains("*") || policy.kv_read.contains(ns)
+                    }
+                    _ => !policy.kv_read.is_empty(),
+                },
+                ("kv", "write") => match &cap.scope {
+                    CapScope::Literal(ns) => {
+                        policy.kv_write.contains("*") || policy.kv_write.contains(ns)
+                    }
+                    _ => !policy.kv_write.is_empty(),
+                },
                 ("macos", "notify") => policy.macos_notify,
                 ("macos", "spotlight") => !policy.macos_spotlight.is_empty(),
                 ("macos", "keychain") => match &cap.scope {
@@ -701,6 +719,12 @@ fn describe_policy(policy: &CapabilityPolicy) -> Vec<String> {
     }
     if policy.sys_clock {
         out.push("sys.clock".into());
+    }
+    for ns in &policy.kv_read {
+        out.push(format!("kv.read(\"{ns}\")"));
+    }
+    for ns in &policy.kv_write {
+        out.push(format!("kv.write(\"{ns}\")"));
     }
     if policy.macos_notify {
         out.push("macos.notify".into());

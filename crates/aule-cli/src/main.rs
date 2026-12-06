@@ -1,8 +1,8 @@
 use aule_check::{check_module, Type};
 use aule_diag::{CheckReport, DiagnosticBag, JsonValue};
 use aule_host::{
-    run_goal, CapabilityPolicy, ExecutionTrace, GoalConfig, LlmConfig, RealHost, ReplayHost,
-    Toolbox, TxSummary,
+    run_goal, run_watch, CapabilityPolicy, ExecutionTrace, GoalConfig, LlmConfig, RealHost,
+    ReplayHost, Toolbox, TxSummary, WatchConfig,
 };
 use aule_syntax::{format_module, parse_module, FnKind, Module};
 use aule_vm::{compile_module, run_tests, Value, Vm};
@@ -36,12 +36,17 @@ fn main() -> ExitCode {
     let mut entry: Option<String> = None;
     let mut trace_path: Option<String> = None;
     let mut record_path: Option<String> = None;
+    let mut record_dir: Option<String> = None;
     let mut workspace: Option<String> = None;
     let mut save_dir: Option<String> = None;
     let mut toolbox_dir: Option<String> = None;
+    let mut state_dir: Option<String> = None;
     let mut promote_name: Option<String> = None;
     let mut model_profile = "reason".to_string();
     let mut max_attempts: usize = 5;
+    let mut interval_ms: u64 = 2_000;
+    let mut on_change_only = false;
+    let mut max_ticks: Option<usize> = None;
     let mut grants: Vec<String> = Vec::new();
     let mut call_args: Vec<String> = Vec::new();
     let mut file_arg: Option<String> = None;
@@ -91,6 +96,35 @@ fn main() -> ExitCode {
             "--toolbox" => {
                 if let Some(val) = args.get(i + 1) {
                     toolbox_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--state-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    state_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--record-dir" => {
+                if let Some(val) = args.get(i + 1) {
+                    record_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--on-change" => on_change_only = true,
+            "--interval" => {
+                if let Some(val) = args.get(i + 1) {
+                    interval_ms = parse_duration_arg(val).unwrap_or(2_000);
+                    i += 2;
+                    continue;
+                }
+            }
+            "--max-ticks" => {
+                if let Some(val) = args.get(i + 1) {
+                    max_ticks = val.parse::<usize>().ok();
                     i += 2;
                     continue;
                 }
@@ -181,6 +215,7 @@ fn main() -> ExitCode {
             transactional,
             save_dir,
             toolbox_dir,
+            state_dir,
             promote_name,
             format,
         );
@@ -218,9 +253,25 @@ fn main() -> ExitCode {
             grants,
             transactional,
             record_path,
+            state_dir,
             format,
         ),
         "replay" => cmd_replay(&path, &src, &toolbox, trace_path, format),
+        "watch" => cmd_watch(
+            &path,
+            &src,
+            &toolbox,
+            entry,
+            workspace,
+            grants,
+            transactional,
+            state_dir,
+            record_dir,
+            interval_ms,
+            on_change_only,
+            max_ticks,
+            format,
+        ),
         other => {
             eprintln!("Unknown subcommand `{other}`");
             print_usage();
@@ -618,6 +669,7 @@ fn cmd_run(
     grants: Vec<String>,
     transactional: bool,
     record_path: Option<String>,
+    state_dir: Option<String>,
     format: OutputFormat,
 ) -> ExitCode {
     let (module, mut diags) = parse_and_resolve(path, src, toolbox);
@@ -697,7 +749,12 @@ fn cmd_run(
 
             let compiled = compile_module(&checked);
             let budget = compiled.functions[&entry_name].budget.clone();
-            let mut host = RealHost::new(policy, transactional, LlmConfig::from_env());
+            let mut host = RealHost::new_with_state(
+                policy,
+                transactional,
+                LlmConfig::from_env(),
+                state_dir.map(PathBuf::from),
+            );
             let mut vm = Vm::new(&compiled, &mut host, budget);
 
             match vm.call_entry(&entry_name, typed_args.clone()) {
@@ -962,6 +1019,116 @@ fn cmd_fmt(path: &str, src: &str, check_only: bool) -> ExitCode {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cmd_watch(
+    path: &str,
+    src: &str,
+    toolbox: &Toolbox,
+    entry_opt: Option<String>,
+    workspace: Option<String>,
+    grants: Vec<String>,
+    transactional: bool,
+    state_dir: Option<String>,
+    record_dir: Option<String>,
+    interval_ms: u64,
+    on_change_only: bool,
+    max_ticks: Option<usize>,
+    format: OutputFormat,
+) -> ExitCode {
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
+    if !diags.has_errors() {
+        let (checked, check_diags) = check_module(&module);
+        diags.extend(check_diags.items);
+        if !diags.has_errors() {
+            let entry_name = match entry_opt {
+                Some(name) => name,
+                None => checked
+                    .manifest
+                    .functions
+                    .iter()
+                    .find(|f| f.kind == FnKind::Workflow)
+                    .or_else(|| checked.manifest.functions.first())
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default(),
+            };
+            let mut policy = CapabilityPolicy::new();
+            for g in &grants {
+                if let Err(e) = policy.add_grant_str(g) {
+                    println!(
+                        "{}",
+                        JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                            .to_pretty_string()
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            let compiled = compile_module(&checked);
+            let cfg = WatchConfig {
+                file: path.to_string(),
+                entry: entry_name,
+                workspace: workspace.map(PathBuf::from),
+                extra_args: Vec::new(),
+                policy,
+                llm: LlmConfig::from_env(),
+                transactional,
+                state_dir: state_dir.map(PathBuf::from),
+                record_dir: record_dir.map(PathBuf::from),
+                interval_ms,
+                on_change_only,
+                max_ticks,
+            };
+            match run_watch(&compiled, cfg, |tick| match format {
+                OutputFormat::Json => {
+                    println!("{}", tick.to_json().to_compact_string());
+                }
+                OutputFormat::Pretty => {
+                    let st = if tick.ok { "OK" } else { "ERR" };
+                    let detail = tick
+                        .value
+                        .as_ref()
+                        .map(JsonValue::to_compact_string)
+                        .or_else(|| tick.error.as_ref().map(JsonValue::to_compact_string))
+                        .unwrap_or_default();
+                    println!(
+                        "[tick #{} {} | {}] {} ({} steps, {} tokens)",
+                        tick.tick, st, tick.trigger, detail, tick.steps, tick.tokens
+                    );
+                }
+            }) {
+                Ok(rep) => {
+                    return if rep.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    };
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                            .to_pretty_string()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    emit_check_failure(path, diags, format);
+    ExitCode::from(1)
+}
+
+fn parse_duration_arg(raw: &str) -> Option<u64> {
+    if let Some(ms) = raw.strip_suffix("ms") {
+        ms.parse::<u64>().ok()
+    } else if let Some(s) = raw.strip_suffix('s') {
+        s.parse::<u64>().ok().map(|v| v * 1000)
+    } else if let Some(m) = raw.strip_suffix('m') {
+        m.parse::<u64>().ok().map(|v| v * 60_000)
+    } else {
+        raw.parse::<u64>().ok().map(|v| v * 1000)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_goal(
     goal: String,
     workspace: Option<String>,
@@ -971,6 +1138,7 @@ fn cmd_goal(
     transactional: bool,
     save_dir: Option<String>,
     toolbox_dir: Option<String>,
+    state_dir: Option<String>,
     promote_name: Option<String>,
     format: OutputFormat,
 ) -> ExitCode {
@@ -996,6 +1164,7 @@ fn cmd_goal(
         transactional,
         save_dir: save_dir.map(PathBuf::from),
         toolbox_dir: toolbox_dir.map(PathBuf::from),
+        state_dir: state_dir.map(PathBuf::from),
         promote_name,
     });
 
@@ -1059,9 +1228,10 @@ fn print_usage() {
          \taule test    <file.aule> [--toolbox <dir>] [--json | --pretty]\n\
          \taule inspect <file.aule> [--toolbox <dir>] [--json | --pretty]\n\
          \taule fmt     <file.aule> [--check]\n\
-         \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--toolbox <dir>] [--json | --pretty]\n\
+         \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--state-dir <dir>] [--toolbox <dir>] [--json | --pretty]\n\
          \taule replay  <file.aule> --trace <trace.json> [--toolbox <dir>] [--json | --pretty]\n\
-         \taule goal    \"<goal>\" [--workspace <dir>] [--grant <cap>...] [--model reason|fast] [--max-attempts N] [--save-dir <dir>] [--promote <name>] [--toolbox <dir>] [--no-tx] [--json | --pretty]\n\
+         \taule watch   <file.aule> [--entry <fn>] [--workspace <dir>] [--grant <cap>...] [--interval 5s] [--on-change] [--max-ticks N] [--state-dir <dir>] [--record-dir <dir>] [--json | --pretty]\n\
+         \taule goal    \"<goal>\" [--workspace <dir>] [--grant <cap>...] [--model reason|fast] [--max-attempts N] [--save-dir <dir>] [--state-dir <dir>] [--promote <name>] [--toolbox <dir>] [--no-tx] [--json | --pretty]\n\
          \taule toolbox <list | promote | inspect | remove> ..."
     );
 }

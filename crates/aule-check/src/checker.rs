@@ -305,6 +305,8 @@ impl<'a> Checker<'a> {
             "forge.promote",
             "secret.use",
             "sys.clock",
+            "kv.read",
+            "kv.write",
             "macos.notify",
             "macos.spotlight",
             "macos.keychain",
@@ -588,6 +590,16 @@ impl<'a> Checker<'a> {
                     namespace: "sys".into(),
                     action: "clock".into(),
                     scope: CapScope::None,
+                },
+                CapSpec {
+                    namespace: "kv".into(),
+                    action: "read".into(),
+                    scope: CapScope::Literal("*".into()),
+                },
+                CapSpec {
+                    namespace: "kv".into(),
+                    action: "write".into(),
+                    scope: CapScope::Literal("*".into()),
                 },
                 CapSpec {
                     namespace: "macos".into(),
@@ -1580,12 +1592,12 @@ impl<'a> Checker<'a> {
         scopes: &mut Vec<BTreeMap<String, LocalVar>>,
         ctx: &FnContext,
     ) -> Type {
-        // 1. Namespaced host/stdlib calls: `fs.*`, `http.*`, `secret.*`, `sys.*`, `log.*`, `json.*`, `macos.*`
+        // 1. Namespaced host/stdlib calls: `fs.*`, `http.*`, `secret.*`, `sys.*`, `log.*`, `json.*`, `kv.*`, `macos.*`
         if let ExprKind::FieldAccess { object, field } = &callee.kind {
             if let ExprKind::Ident(ns) = &object.kind {
                 if matches!(
                     ns.as_str(),
-                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "macos"
+                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "kv" | "macos"
                 ) {
                     return self.check_host_call(ns, field, args, span, scopes, ctx);
                 }
@@ -2186,6 +2198,132 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 Type::Unit
+            }
+            ("kv", "get") => {
+                if args.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.get` expects 2 arguments `(namespace: String, key: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                if !t0.is_compatible(&Type::String) || !t1.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.get` expects `(String, String)`",
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "kv".into(),
+                        action: "read".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(
+                    Box::new(Type::Option(Box::new(Type::String))),
+                    Box::new(Type::String),
+                )
+            }
+            ("kv", "set") => {
+                if args.len() != 3 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.set` expects 3 arguments `(namespace: String, key: String, value: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                let t2 = self.check_expr(&args[2].value, Some(&Type::String), scopes, ctx);
+                self.check_no_secret(&t2, &args[2].span, "kv.set value");
+                if !t0.is_compatible(&Type::String)
+                    || !t1.is_compatible(&Type::String)
+                    || !t2.is_compatible(&Type::String)
+                {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.set` expects `(String, String, String)`",
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "kv".into(),
+                        action: "write".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+            }
+            ("kv", "delete") => {
+                if args.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.delete` expects 2 arguments `(namespace: String, key: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                if !t0.is_compatible(&Type::String) || !t1.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.delete` expects `(String, String)`",
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "kv".into(),
+                        action: "write".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+            }
+            ("kv", "keys") => {
+                if args.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`kv.keys` expects 1 argument `(namespace: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                if !t0.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[0].span.clone(),
+                        format!("`kv.keys` expects `String`, found `{t0}`"),
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "kv".into(),
+                        action: "read".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(
+                    Box::new(Type::List(Box::new(Type::String))),
+                    Box::new(Type::String),
+                )
             }
             ("macos", "notify") => {
                 if args.len() != 2 {

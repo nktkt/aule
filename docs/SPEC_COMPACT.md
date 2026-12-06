@@ -38,6 +38,7 @@ Aule is a strict, capability-safe, resource-bounded language for autonomous AI h
 - `forge.promote(namespace)` — Promote verified module to toolbox
 - `secret.use(name)` — Read `Secret<String>` by name
 - `sys.clock` — Read current timestamp
+- `kv.read(ns)` / `kv.write(ns)` — Namespace-isolated transactional persistent KV memory (rolls back automatically on error/`ensures` failure)
 - `macos.notify` — Send macOS user notification
 - `macos.spotlight(root)` — Spotlight search confined to `root`
 - `macos.keychain(service)` — Read `Secret<String>` from macOS Keychain
@@ -59,6 +60,10 @@ Aule is a strict, capability-safe, resource-bounded language for autonomous AI h
 - `secret.get(name: String) -> Result<Secret<String>, String>`
 - `sys.now_ms() -> Int`
 - `log.info(msg: String) -> Unit`
+- `kv.get(ns: String, key: String) -> Result<Option<String>, String>`
+- `kv.set(ns: String, key: String, value: String) -> Result<Unit, String>` (no `Secret<String>`)
+- `kv.delete(ns: String, key: String) -> Result<Unit, String>`
+- `kv.keys(ns: String) -> Result<List<String>, String>`
 - `macos.notify(title: String, body: String) -> Result<Unit, String>`
 - `macos.spotlight(root: Path, query: String) -> Result<List<Path>, String>`
 - `macos.keychain_get(service: String, account: String) -> Result<Secret<String>, String>`

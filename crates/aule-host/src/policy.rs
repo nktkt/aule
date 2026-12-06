@@ -13,6 +13,8 @@ pub struct CapabilityPolicy {
     pub forge_compile: bool,
     pub forge_promote: BTreeSet<String>,
     pub sys_clock: bool,
+    pub kv_read: BTreeSet<String>,
+    pub kv_write: BTreeSet<String>,
     pub macos_notify: bool,
     pub macos_spotlight: Vec<PathBuf>,
     pub macos_keychain: BTreeSet<String>,
@@ -75,6 +77,15 @@ impl CapabilityPolicy {
             "sys.clock" => {
                 self.sys_clock = true;
             }
+            "kv.read" => {
+                let ns = scope.ok_or("`kv.read` grant requires namespace: `kv.read:ns`")?;
+                self.kv_read.insert(ns.to_string());
+            }
+            "kv.write" => {
+                let ns = scope.ok_or("`kv.write` grant requires namespace: `kv.write:ns`")?;
+                self.kv_read.insert(ns.to_string());
+                self.kv_write.insert(ns.to_string());
+            }
             "macos.notify" => {
                 self.macos_notify = true;
             }
@@ -94,7 +105,7 @@ impl CapabilityPolicy {
             }
             other => {
                 return Err(format!(
-                    "Unknown grant `{other}`. Valid grants: fs.read:<path>, fs.write:<path>, http.request:<host>, llm.call:<profile>, secret.use:<name>, forge.compile, forge.promote:<ns>, sys.clock, macos.notify, macos.spotlight:<path>, macos.keychain:<service>, macos.clipboard_read, macos.clipboard_write"
+                    "Unknown grant `{other}`. Valid grants: fs.read:<path>, fs.write:<path>, http.request:<host>, llm.call:<profile>, secret.use:<name>, forge.compile, forge.promote:<ns>, sys.clock, kv.read:<ns>, kv.write:<ns>, macos.notify, macos.spotlight:<path>, macos.keychain:<service>, macos.clipboard_read, macos.clipboard_write"
                 ));
             }
         }
@@ -259,6 +270,32 @@ impl CapabilityPolicy {
             "Sandbox denied `sys.clock`",
         )
         .with_hint("Pass `--grant sys.clock` to authorize clock reads."))
+    }
+
+    pub fn check_kv_read(&self, ns: &str, span: &Span) -> Result<(), Diagnostic> {
+        if self.kv_read.contains("*") || self.kv_read.contains(ns) {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            format!("Sandbox denied `kv.read(\"{ns}\")`"),
+        )
+        .with_hint(format!(
+            "Pass `--grant kv.read:{ns}` (or `kv.write:{ns}`) to authorize."
+        )))
+    }
+
+    pub fn check_kv_write(&self, ns: &str, span: &Span) -> Result<(), Diagnostic> {
+        if self.kv_write.contains("*") || self.kv_write.contains(ns) {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            format!("Sandbox denied `kv.write(\"{ns}\")`"),
+        )
+        .with_hint(format!("Pass `--grant kv.write:{ns}` to authorize.")))
     }
 
     pub fn check_macos_notify(&self, span: &Span) -> Result<(), Diagnostic> {

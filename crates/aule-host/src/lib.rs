@@ -2,20 +2,24 @@ pub mod deepseek;
 pub mod glob;
 pub mod goal;
 pub mod http;
+pub mod kv;
 pub mod macos;
 pub mod policy;
 pub mod real_host;
 pub mod replay;
 pub mod toolbox;
 pub mod txn;
+pub mod watch;
 
 pub use deepseek::LlmConfig;
 pub use goal::{run_goal, GoalAttempt, GoalConfig, GoalReport};
+pub use kv::TransactionalKvStore;
 pub use policy::CapabilityPolicy;
 pub use real_host::RealHost;
 pub use replay::{ExecutionTrace, ReplayHost};
 pub use toolbox::{Toolbox, ToolboxEntry};
 pub use txn::{TxSummary, WorkspaceTransactions};
+pub use watch::{run_watch, WatchConfig, WatchReport, WatchTickReport};
 
 #[cfg(test)]
 mod tests {
@@ -481,6 +485,7 @@ test "run_goal builds markdown summary" {
             transactional: true,
             save_dir: Some(save_dir.clone()),
             toolbox_dir: None,
+            state_dir: None,
             promote_name: None,
         });
         server.join().unwrap();
@@ -560,6 +565,7 @@ test "t" { mock fs.write(Path("/a/keep.txt"), "OVERWRITTEN") => Ok(()); assert(t
             transactional: true,
             save_dir: None,
             toolbox_dir: None,
+            state_dir: None,
             promote_name: None,
         });
         server.join().unwrap();
@@ -659,6 +665,7 @@ test "run_goal uses imported md_helpers" {
             transactional: true,
             save_dir: None,
             toolbox_dir: Some(tb_dir.clone()),
+            state_dir: None,
             promote_name: Some("bullet_indexer".into()),
         });
         server.join().unwrap();
@@ -717,5 +724,123 @@ test "mocked macos notify passes" {
             .call_entry("ping", Vec::new())
             .expect_err("ungranted macos.notify must fail");
         assert_eq!(err.code, ErrorCode::CapMissing);
+    }
+
+    #[test]
+    fn transactional_kv_memory_and_autonomous_watch_loop() {
+        let ws = make_temp_dir("watch_ws");
+        let state_dir = make_temp_dir("watch_state");
+        let rec_dir = make_temp_dir("watch_traces");
+        fs::write(ws.join("one.md"), "# First doc").unwrap();
+
+        // 1. Secret<String> MUST NOT flow into kv.set
+        let leak_kv = r#"
+tool bad_kv() -> Result<Unit, String>
+  requires [secret.use("KEY"), kv.write("mem")]
+  budget   { steps: 10_000 }
+{
+  let s = secret.get("KEY")?;
+  return kv.set("mem", "leaked", s);
+}
+"#;
+        let (lm, lpd) = parse_module("leak_kv.aule", leak_kv);
+        assert!(!lpd.has_errors());
+        let (_, lcd) = check_module(&lm);
+        assert!(lcd.items.iter().any(|d| d.code == ErrorCode::SecretLeak));
+
+        // 2. Failing `ensures` MUST roll back KV mutations
+        let rollback_src = r#"
+workflow fail_kv() -> Result<String, String>
+  requires [kv.write("mem")]
+  budget   { steps: 20_000 }
+  ensures  |out| out == "OK"
+{
+  kv.set("mem", "corrupt", "yes")?;
+  return Ok("NOPE");
+}
+"#;
+        let compiled_rb = compile(rollback_src);
+        let mut pol_rb = CapabilityPolicy::new();
+        pol_rb.add_grant_str("kv.write:mem").unwrap();
+        let mut host_rb = RealHost::new_with_state(pol_rb, true, LlmConfig::from_env(), Some(state_dir.clone()));
+        let mut vm_rb = Vm::new(&compiled_rb, &mut host_rb, compiled_rb.functions["fail_kv"].budget.clone());
+        let err = vm_rb.call_entry("fail_kv", Vec::new()).expect_err("ensures must fail");
+        assert_eq!(err.code, ErrorCode::EnsuresFailed);
+        host_rb.rollback_transactions();
+        let mut verify_kv = TransactionalKvStore::new(state_dir.clone());
+        assert_eq!(verify_kv.get("mem", "corrupt").unwrap(), None);
+
+        // 3. Autonomous incremental watcher: processes unseen .md files across 2 ticks via KV memory!
+        let watch_src = r#"
+workflow sync_new_docs(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root), kv.read("sync"), kv.write("sync")]
+  budget   { steps: 100_000, mem: 16MB, time: 10s }
+  ensures  |out| out.starts_with("processed=")
+{
+  let files = fs.glob(root, "**/*.md")?;
+  let mut newly = 0;
+  for f in files {
+    let fname = f.file_name().unwrap_or("");
+    let seen = kv.get("sync", fname)?;
+    if seen.is_none() {
+      kv.set("sync", fname, "done")?;
+      newly = newly + 1;
+    }
+  }
+  let all_keys = kv.keys("sync")?;
+  fs.write(root.join("STATUS.txt"), "total=" + int_to_string(all_keys.len()))?;
+  return Ok("processed=" + int_to_string(newly) + " total=" + int_to_string(all_keys.len()));
+}
+"#;
+        let compiled_w = compile(watch_src);
+        let mut pol_w = CapabilityPolicy::new();
+        pol_w
+            .add_grant_str(&format!("fs.write:{}", ws.display()))
+            .unwrap();
+        pol_w.add_grant_str("kv.write:sync").unwrap();
+
+        let ws_for_cb = ws.clone();
+        let rep = run_watch(
+            &compiled_w,
+            WatchConfig {
+                file: "watch.aule".into(),
+                entry: "sync_new_docs".into(),
+                workspace: Some(ws.clone()),
+                extra_args: Vec::new(),
+                policy: pol_w,
+                llm: LlmConfig::from_env(),
+                transactional: true,
+                state_dir: Some(state_dir.clone()),
+                record_dir: Some(rec_dir.clone()),
+                interval_ms: 10,
+                on_change_only: false,
+                max_ticks: Some(2),
+            },
+            |tick| {
+                // After tick 1, drop a second file before tick 2 runs
+                if tick.tick == 1 {
+                    fs::write(ws_for_cb.join("two.md"), "# Second doc").unwrap();
+                }
+            },
+        )
+        .expect("watch should succeed");
+
+        assert!(rep.ok);
+        assert_eq!(rep.ticks_executed, 2);
+        assert_eq!(
+            rep.ticks[0].value.as_ref().unwrap().to_compact_string(),
+            r#"{"Ok":"processed=1 total=1"}"#
+        );
+        assert_eq!(
+            rep.ticks[1].value.as_ref().unwrap().to_compact_string(),
+            r#"{"Ok":"processed=1 total=2"}"#
+        );
+        assert_eq!(fs::read_to_string(ws.join("STATUS.txt")).unwrap(), "total=2");
+        assert!(rec_dir.join("tick_0001.trace.json").is_file());
+        assert!(rec_dir.join("tick_0002.trace.json").is_file());
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&state_dir);
+        let _ = fs::remove_dir_all(&rec_dir);
     }
 }

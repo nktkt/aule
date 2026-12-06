@@ -1,0 +1,37 @@
+// Incremental autonomous watcher with transactional persistent KV memory.
+// Run:
+//   aule watch examples/incremental_kv_watcher.aule \
+//     --workspace /tmp/docs --grant fs.write:/tmp/docs --grant kv.write:doc_sync --on-change --pretty
+
+workflow sync_docs(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root), kv.read("doc_sync"), kv.write("doc_sync")]
+  budget   { steps: 200_000, mem: 32MB, time: 30s }
+  ensures  |out| out.starts_with("new=")
+{
+  let files = fs.glob(root, "**/*.md")?;
+  let mut new_count = 0;
+  for f in files {
+    let name = f.file_name().unwrap_or("");
+    let prev = kv.get("doc_sync", name)?;
+    if prev.is_none() {
+      kv.set("doc_sync", name, "indexed")?;
+      new_count = new_count + 1;
+    }
+  }
+  let all = kv.keys("doc_sync")?;
+  let status = "new=" + int_to_string(new_count) + " total=" + int_to_string(all.len());
+  fs.write(root.join("SYNC_STATUS.txt"), status)?;
+  return Ok(status);
+}
+
+test "sync_docs indexes unseen files using KV memory" {
+  mock fs.glob(Path("/w"), "**/*.md") => Ok([Path("/w/a.md"), Path("/w/b.md")]);
+  mock kv.get("doc_sync", "a.md") => Ok(Some("indexed"));
+  mock kv.get("doc_sync", "b.md") => Ok(None);
+  mock kv.set("doc_sync", "b.md", "indexed") => Ok(());
+  mock kv.keys("doc_sync") => Ok(["a.md", "b.md"]);
+  mock fs.write() => Ok(());
+
+  let out = sync_docs(Path("/w"))?;
+  assert(out == "new=1 total=2");
+}

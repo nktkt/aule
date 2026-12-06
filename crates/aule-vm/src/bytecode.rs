@@ -806,7 +806,7 @@ impl<'a> FnCompiler<'a> {
             if let ExprKind::Ident(ns) = &object.kind {
                 if matches!(
                     ns.as_str(),
-                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "macos"
+                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "kv" | "macos"
                 ) {
                     for a in args {
                         self.compile_expr(&a.value);

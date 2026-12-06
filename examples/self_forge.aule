@@ -1,0 +1,49 @@
+type GeneratedTool {
+  name: String,
+  source: String,
+}
+
+workflow forge_with_self_repair(goal: String) -> Result<ForgeArtifact, String>
+  requires [llm.call("reason"), forge.compile]
+  budget   { steps: 200000, mem: 32MB, llm_calls: 4, tokens: 32000, time: 1m }
+  ensures  |art| art.passed_tests >= 1
+{
+  let mut last_error = "";
+  let mut final_artifact: Option<ForgeArtifact> = None;
+  loop max 3 {
+    let candidate: GeneratedTool = infer {
+      model: "reason",
+      system: "Generate a valid Aule module with passing tests. Fix diagnostics if provided.",
+      prompt: "Goal: " + goal + "\nPrevious diagnostics: " + last_error,
+      input: goal,
+      output: GeneratedTool,
+      retries: 1,
+    }?;
+    let forged = forge {
+      name: candidate.name,
+      source: candidate.source,
+      grant: [],
+      require_tests: true,
+    };
+    match forged {
+      Ok(artifact) => {
+        final_artifact = Some(artifact);
+        break;
+      },
+      Err(diag_json) => {
+        last_error = diag_json;
+      },
+    }
+  }
+  return match final_artifact {
+    Some(art) => Ok(art),
+    None => Err("Failed to forge valid module within 3 attempts: " + last_error),
+  };
+}
+
+test "forge_with_self_repair validates generated Aule code offline" {
+  mock llm.call("reason") => Ok(GeneratedTool { name: "word_counter", source: "pure fn count_words(text: String) -> Int { let t = text.trim(); if t.len() == 0 { return 0; } return t.split(\" \").len(); } test \"counts words\" { assert(count_words(\"hello aule world\") == 3); assert(count_words(\"   \") == 0); }" });
+  let artifact = forge_with_self_repair("count whitespace-separated words")?;
+  assert(artifact.name == "word_counter");
+  assert(artifact.passed_tests == 1);
+}

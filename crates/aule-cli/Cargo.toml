@@ -1,0 +1,14 @@
+[package]
+name = "aule-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "aule"
+path = "src/main.rs"
+
+[dependencies]
+aule-diag.workspace = true
+aule-syntax.workspace = true
+aule-check.workspace = true
+aule-vm.workspace = true

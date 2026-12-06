@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aule-diag",
+    "crates/aule-syntax",
+    "crates/aule-check",
+    "crates/aule-vm",
+    "crates/aule-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+aule-diag = { path = "crates/aule-diag" }
+aule-syntax = { path = "crates/aule-syntax" }
+aule-check = { path = "crates/aule-check" }
+aule-vm = { path = "crates/aule-vm" }

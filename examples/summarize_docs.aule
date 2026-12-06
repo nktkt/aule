@@ -1,0 +1,63 @@
+enum Severity {
+  Low,
+  Medium,
+  High,
+}
+
+type Issue {
+  file: Path,
+  severity: Severity,
+  summary: String,
+}
+
+type Report {
+  checked_files: Int,
+  issues: List<Issue>,
+}
+
+pure fn count_high_severity(r: Report) -> Int {
+  let mut count = 0;
+  for issue in r.issues {
+    let inc = match issue.severity {
+      Severity::Low => 0,
+      Severity::Medium => 0,
+      Severity::High => 1,
+    };
+    count = count + inc;
+  }
+  return count;
+}
+
+tool collect_markdown(root: Path) -> Result<List<Path>, String>
+  requires [fs.read(root)]
+  budget   { steps: 50000, mem: 16MB, time: 10s }
+{
+  return fs.glob(root, "**/*.md");
+}
+
+workflow audit_docs(root: Path) -> Result<Report, String>
+  requires [fs.read(root), llm.call("fast")]
+  budget   { steps: 200000, mem: 32MB, llm_calls: 3, tokens: 24000, time: 1m }
+  ensures  |out| out.checked_files >= 0
+{
+  let files = collect_markdown(root)?;
+  let contents = fs.read_many(files, max_bytes: 128KB)?;
+  let report: Report = infer {
+    model: "fast",
+    system: "You audit documentation for broken instructions or security issues.",
+    prompt: "Return structured issues found across these markdown documents.",
+    input: contents,
+    output: Report,
+    retries: 2,
+  }?;
+  return Ok(report);
+}
+
+test "audit_docs aggregates high severity issues deterministically" {
+  mock fs.glob("/docs", "**/*.md") => Ok([Path("/docs/setup.md"), Path("/docs/api.md")]);
+  mock fs.read_many([Path("/docs/setup.md"), Path("/docs/api.md")], max_bytes: 128KB) => Ok(["# Setup guide", "# API reference"]);
+  mock llm.call("fast") => Ok(Report { checked_files: 2, issues: [Issue { file: Path("/docs/setup.md"), severity: Severity::Low, summary: "Typo in heading" }, Issue { file: Path("/docs/api.md"), severity: Severity::High, summary: "Missing auth header note" }] });
+  let report = audit_docs(Path("/docs"))?;
+  assert(report.checked_files == 2, "expected 2 checked files");
+  assert(count_high_severity(report) == 1, "expected 1 high severity issue");
+}

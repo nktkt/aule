@@ -1,0 +1,70 @@
+# Aule
+
+**Aule** is an AI-native, capability-safe, resource-bounded programming language and autonomous harness runtime built in Rust (zero external crate dependencies) for macOS.
+
+It is designed for **zero-human-intervention autonomous workflows**: AI agents author both **workflows (harnesses)** and **local tools** in `.aule`, and the compiler + bounded bytecode VM enforce strict capability attenuation, secret isolation, resource budgets, and verification-gated self-extension (`forge`).
+
+---
+
+## Core Design Principles
+
+1. **Zero Ambient Authority**: No global filesystem, network, or shell access. Every effect must be declared via `requires [...]` and can only be delegated as a subset (**least-privilege attenuation**).
+2. **Bounded Everything**: Mandatory `budget { steps, mem, time, llm_calls, tokens }` on every `tool` and `workflow`. Unbounded `while` loops are forbidden in the grammar (`for` and `loop max N` only).
+3. **3-Tier Effect Separation**:
+   - `pure fn` — deterministic, side-effect free
+   - `tool` — capability-scoped local operations (no `infer` / `forge`)
+   - `workflow` — orchestration with `infer` (structured LLM calls), `forge` (self-extension), and `ensures` postconditions
+4. **`Secret<String>` Isolation**: Secret values cannot flow into LLM prompts/inputs, logs, files, JSON serialization, or string coercion — enforced statically even when nested inside user-defined types.
+5. **Verification-Gated Self-Extension (`forge`)**: Dynamically generated `.aule` modules are parsed, type/capability/secret-checked, double-lock verified against granted capabilities, and run through their built-in `test` suites before promotion.
+6. **AI-First Diagnostics**: All CLI commands emit structured JSON diagnostics (`code`, `span`, `expected`, `available`, `hint`) optimized for 1-turn autonomous repair.
+
+---
+
+## Quick Start
+
+```bash
+# Run workspace tests
+cargo test --workspace
+
+# Check a module (JSON diagnostics by default, or --pretty)
+cargo run --bin aule -- check examples/summarize_docs.aule --pretty
+
+# Run built-in deterministic mock tests
+cargo run --bin aule -- test examples/summarize_docs.aule --pretty
+cargo run --bin aule -- test examples/self_forge.aule --pretty
+
+# Inspect capabilities, budgets, bytecode counts, and auto-generated JSON Schemas
+cargo run --bin aule -- inspect examples/summarize_docs.aule --json
+
+# See static security checks in action (E_CAP_MISSING, E_SECRET_LEAK, E_CAP_ESCALATION, E_MATCH_NON_EXHAUSTIVE)
+cargo run --bin aule -- check examples/security_violations.aule --json
+
+# Canonical formatter
+cargo run --bin aule -- fmt --check examples/summarize_docs.aule
+```
+
+---
+
+## Workspace Structure
+
+```text
+crates/
+├── aule-diag/     # Spans, error codes, structured JSON diagnostics, built-in RFC 8259 JSON engine
+├── aule-syntax/   # Lexer, recursive-descent parser, AST, canonical formatter
+├── aule-check/    # Bidirectional type checker, 3-tier effects, capability subsumption, Secret<T> isolation, JSON Schema
+├── aule-vm/       # Bytecode compiler, budget-bounded stack VM, ensures verification, MockHost, offline forge verifier
+└── aule-cli/      # Unified `aule` CLI (`check`, `test`, `inspect`, `fmt`)
+docs/
+└── SPEC_COMPACT.md  # Compact specification designed for direct LLM system-prompt injection
+examples/
+├── summarize_docs.aule
+├── self_forge.aule
+└── security_violations.aule
+```
+
+## Roadmap
+
+- [x] **Phase 1**: Zero-dependency language core, static capability/secret/effect/budget checker, bounded bytecode VM, built-in `test`/`mock`, offline `forge` verifier, `aule` CLI
+- [ ] **Phase 2**: `aule-host` — sandboxed FS with macOS APFS `clonefile(2)` copy-on-write transactions & auto-rollback, DeepSeek OpenAI-compatible provider (`fast` / `reason`), `aule run` & deterministic `aule replay`
+- [ ] **Phase 3**: Full autonomous `aule goal` self-forging & self-repairing harness loop
+- [ ] **Phase 4**: Persistent verified toolbox registry (`~/.aule/toolbox/`) & optional macOS native Swift bridge

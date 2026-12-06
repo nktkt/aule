@@ -781,7 +781,10 @@ impl<'a> FnCompiler<'a> {
     fn compile_call(&mut self, callee: &Expr, args: &[CallArg], span: &Span) {
         if let ExprKind::FieldAccess { object, field } = &callee.kind {
             if let ExprKind::Ident(ns) = &object.kind {
-                if matches!(ns.as_str(), "fs" | "http" | "secret" | "sys" | "log" | "json") {
+                if matches!(
+                    ns.as_str(),
+                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "macos"
+                ) {
                     for a in args {
                         self.compile_expr(&a.value);
                     }

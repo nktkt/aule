@@ -1,6 +1,7 @@
 use crate::deepseek::{call_deepseek_structured, LlmConfig};
 use crate::glob::glob_files;
 use crate::http::curl_request;
+use crate::macos;
 use crate::policy::CapabilityPolicy;
 use crate::txn::{TxSummary, WorkspaceTransactions};
 use aule_check::{CapScope, UserTypeDef};
@@ -241,6 +242,53 @@ impl HostRuntime for RealHost {
                 eprintln!("[aule:info] {msg}");
                 self.record("log", "log.info", &args, &Value::Unit, 0);
                 return Ok(Value::Unit);
+            }
+            ("macos", "notify") => {
+                let title = expect_string_arg(&args, 0, span)?;
+                let body = expect_string_arg(&args, 1, span)?;
+                self.policy.check_macos_notify(span)?;
+                match macos::send_notification(&title, &body) {
+                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("macos", "spotlight") => {
+                let raw_root = expect_path_arg(&args, 0, span)?;
+                let query = expect_string_arg(&args, 1, span)?;
+                let canon = self.policy.resolve_spotlight_root(&raw_root, span)?;
+                match macos::spotlight_search(&canon, &query) {
+                    Ok(paths) => Value::Result(Ok(Box::new(Value::List(
+                        paths
+                            .into_iter()
+                            .map(|p| Value::Path(p.to_string_lossy().into_owned()))
+                            .collect(),
+                    )))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("macos", "keychain_get") => {
+                let service = expect_string_arg(&args, 0, span)?;
+                let account = expect_string_arg(&args, 1, span)?;
+                self.policy.check_macos_keychain(&service, span)?;
+                match macos::keychain_get(&service, &account) {
+                    Ok(secret) => Value::Result(Ok(Box::new(Value::Secret(secret)))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("macos", "clipboard_read") => {
+                self.policy.check_macos_clipboard_read(span)?;
+                match macos::clipboard_read() {
+                    Ok(text) => Value::Result(Ok(Box::new(Value::String(text)))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
+            }
+            ("macos", "clipboard_write") => {
+                let text = expect_string_arg(&args, 0, span)?;
+                self.policy.check_macos_clipboard_write(span)?;
+                match macos::clipboard_write(&text) {
+                    Ok(()) => Value::Result(Ok(Box::new(Value::Unit))),
+                    Err(e) => Value::Result(Err(Box::new(Value::String(e)))),
+                }
             }
             _ => {
                 return Err(Diagnostic::error(

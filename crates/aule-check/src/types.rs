@@ -430,7 +430,9 @@ impl CapSpec {
         match (&self.scope, &needed.scope) {
             (CapScope::None, CapScope::None) => true,
             (CapScope::Literal(a), CapScope::Literal(b)) => {
-                if self.namespace == "fs" {
+                if self.namespace == "fs"
+                    || (self.namespace == "macos" && self.action == "spotlight")
+                {
                     path_within(a, b)
                 } else {
                     a == "*" || a == b

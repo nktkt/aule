@@ -8,10 +8,17 @@ pub struct Module {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Use(UseDecl),
     Type(TypeDecl),
     Enum(EnumDecl),
     Fn(FnDecl),
     Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseDecl {
+    pub module_name: String,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

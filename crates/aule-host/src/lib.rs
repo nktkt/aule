@@ -2,9 +2,11 @@ pub mod deepseek;
 pub mod glob;
 pub mod goal;
 pub mod http;
+pub mod macos;
 pub mod policy;
 pub mod real_host;
 pub mod replay;
+pub mod toolbox;
 pub mod txn;
 
 pub use deepseek::LlmConfig;
@@ -12,6 +14,7 @@ pub use goal::{run_goal, GoalAttempt, GoalConfig, GoalReport};
 pub use policy::CapabilityPolicy;
 pub use real_host::RealHost;
 pub use replay::{ExecutionTrace, ReplayHost};
+pub use toolbox::{Toolbox, ToolboxEntry};
 pub use txn::{TxSummary, WorkspaceTransactions};
 
 #[cfg(test)]
@@ -477,6 +480,8 @@ test "run_goal builds markdown summary" {
             max_attempts: 4,
             transactional: true,
             save_dir: Some(save_dir.clone()),
+            toolbox_dir: None,
+            promote_name: None,
         });
         server.join().unwrap();
 
@@ -554,6 +559,8 @@ test "t" { mock fs.write(Path("/a/keep.txt"), "OVERWRITTEN") => Ok(()); assert(t
             max_attempts: 1,
             transactional: true,
             save_dir: None,
+            toolbox_dir: None,
+            promote_name: None,
         });
         server.join().unwrap();
 
@@ -567,5 +574,148 @@ test "t" { mock fs.write(Path("/a/keep.txt"), "OVERWRITTEN") => Ok(()); assert(t
         assert_eq!(fs::read_to_string(ws.join("keep.txt")).unwrap(), "safe");
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn toolbox_promotion_import_reuse_and_goal_auto_promote() {
+        let tb_dir = make_temp_dir("toolbox");
+        let ws = make_temp_dir("goal_reuse_ws");
+        fs::write(ws.join("doc.md"), "# Hello Aule\nBody line").unwrap();
+
+        let toolbox = Toolbox::open(tb_dir.clone());
+
+        // 1. Reject promotion of untested module
+        let untested = "pure fn double(x: Int) -> Int { return x * 2; }";
+        assert!(toolbox.promote("untested", untested, "no tests", None).is_err());
+
+        // 2. Promote a verified utility module
+        let utils_src = r##"
+pure fn format_bullet(name: String) -> String {
+  return "* " + name;
+}
+
+test "format_bullet formats item" {
+  assert(format_bullet("doc.md") == "* doc.md");
+}
+"##;
+        let entry = toolbox
+            .promote("md_helpers", utils_src, "Markdown bullet helpers", None)
+            .expect("promotion must succeed");
+        assert_eq!(entry.name, "md_helpers");
+        assert_eq!(entry.passed_tests, 1);
+
+        // 3. Autonomous goal reuses `use md_helpers;` from toolbox AND auto-promotes itself!
+        let consumer_src = r##"
+use md_helpers;
+
+workflow run_goal(root: Path) -> Result<String, String>
+  requires [fs.read(root), fs.write(root)]
+  budget   { steps: 50_000, mem: 16MB, time: 10s }
+  ensures  |out| out == "DONE"
+{
+  let files = fs.glob(root, "**/*.md")?;
+  let mut lines: List<String> = ["# Index"];
+  for f in files {
+    lines.push(format_bullet(f.file_name().unwrap_or("x")));
+  }
+  fs.write(root.join("OUT.md"), lines.join("\n"))?;
+  return Ok("DONE");
+}
+
+test "run_goal uses imported md_helpers" {
+  mock fs.glob("/d", "**/*.md") => Ok([Path("/d/a.md")]);
+  mock fs.write(Path("/d/OUT.md"), "# Index\n* a.md") => Ok(());
+  let r = run_goal(Path("/d"))?;
+  assert(r == "DONE");
+}
+"##;
+        let plan_json = aule_diag::JsonValue::object([
+            ("module_name", aule_diag::JsonValue::from("bullet_indexer")),
+            ("entry", aule_diag::JsonValue::from("run_goal")),
+            ("rationale", aule_diag::JsonValue::from("reuses md_helpers")),
+            ("source", aule_diag::JsonValue::from(consumer_src)),
+        ])
+        .to_compact_string();
+
+        let (addr, server) = spawn_mock_llm_sequence(vec![plan_json]);
+        let mut policy = CapabilityPolicy::new();
+        policy
+            .add_grant_str(&format!("fs.write:{}", ws.display()))
+            .unwrap();
+
+        let report = run_goal(GoalConfig {
+            goal: "Build bulleted markdown index".into(),
+            workspace: Some(ws.clone()),
+            policy,
+            llm: LlmConfig {
+                base_url: format!("http://{addr}"),
+                api_key: Some("test-key".into()),
+                fast_model: "deepseek-chat".into(),
+                reason_model: "deepseek-reasoner".into(),
+                timeout_secs: 10,
+            },
+            model_profile: "reason".into(),
+            max_attempts: 2,
+            transactional: true,
+            save_dir: None,
+            toolbox_dir: Some(tb_dir.clone()),
+            promote_name: Some("bullet_indexer".into()),
+        });
+        server.join().unwrap();
+
+        assert!(report.ok, "goal failed: {:?}", report.error);
+        assert_eq!(report.promoted_tool.as_deref(), Some("bullet_indexer"));
+        assert_eq!(
+            fs::read_to_string(ws.join("OUT.md")).unwrap(),
+            "# Index\n* doc.md"
+        );
+        let tools = toolbox.list().unwrap();
+        assert_eq!(tools.len(), 2);
+
+        let _ = fs::remove_dir_all(&tb_dir);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn macos_capabilities_enforce_secret_isolation_and_policy() {
+        // 1. Keychain secret MUST NOT leak into macos.notify or macos.clipboard_write
+        let leak_src = r#"
+tool bad_keychain() -> Result<Unit, String>
+  requires [macos.keychain("aule-svc"), macos.clipboard_write]
+  budget   { steps: 10_000 }
+{
+  let s = macos.keychain_get("aule-svc", "bot")?;
+  return macos.clipboard_write(s);
+}
+"#;
+        let (m, pd) = parse_module("leak.aule", leak_src);
+        assert!(!pd.has_errors());
+        let (_, cd) = check_module(&m);
+        assert!(cd.items.iter().any(|d| d.code == ErrorCode::SecretLeak));
+
+        // 2. Runtime policy denies macos.notify when not granted
+        let notify_src = r#"
+tool ping() -> Result<Unit, String>
+  requires [macos.notify]
+  budget   { steps: 10_000 }
+{
+  return macos.notify("Aule", "Done");
+}
+test "mocked macos notify passes" {
+  mock macos.notify("Aule", "Done") => Ok(());
+  let _ = ping()?;
+  assert(true);
+}
+"#;
+        let compiled = compile(notify_src);
+        let test_rep = aule_vm::run_tests(&compiled);
+        assert!(test_rep.ok);
+
+        let mut host = RealHost::new(CapabilityPolicy::new(), false, LlmConfig::from_env());
+        let mut vm = Vm::new(&compiled, &mut host, compiled.functions["ping"].budget.clone());
+        let err = vm
+            .call_entry("ping", Vec::new())
+            .expect_err("ungranted macos.notify must fail");
+        assert_eq!(err.code, ErrorCode::CapMissing);
     }
 }

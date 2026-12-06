@@ -3,6 +3,7 @@ use aule_diag::{Diagnostic, DiagnosticBag, ErrorCode, Span};
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Keywords
+    Use,
     Type,
     Enum,
     Pure,
@@ -473,6 +474,7 @@ impl<'a> Lexer<'a> {
         }
         let text = &self.src[start..self.pos];
         let kind = match text {
+            "use" => TokenKind::Use,
             "type" => TokenKind::Type,
             "enum" => TokenKind::Enum,
             "pure" => TokenKind::Pure,

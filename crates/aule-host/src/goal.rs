@@ -3,6 +3,7 @@ use crate::glob::glob_files;
 use crate::policy::{canonicalize_root, CapabilityPolicy};
 use crate::real_host::RealHost;
 use crate::replay::ExecutionTrace;
+use crate::toolbox::Toolbox;
 use crate::txn::TxSummary;
 use aule_check::{check_module, CapScope, Type, UserTypeDef};
 use aule_diag::{Diagnostic, ErrorCode, JsonValue, Span};
@@ -24,6 +25,8 @@ pub struct GoalConfig {
     pub max_attempts: usize,
     pub transactional: bool,
     pub save_dir: Option<PathBuf>,
+    pub toolbox_dir: Option<PathBuf>,
+    pub promote_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +68,7 @@ pub struct GoalReport {
     pub transactions: Vec<TxSummary>,
     pub saved_module_path: Option<String>,
     pub saved_trace_path: Option<String>,
+    pub promoted_tool: Option<String>,
     pub error: Option<String>,
 }
 
@@ -93,6 +97,9 @@ impl GoalReport {
         }
         if let Some(p) = &self.saved_trace_path {
             map.insert("saved_trace_path".into(), JsonValue::from(p.clone()));
+        }
+        if let Some(pt) = &self.promoted_tool {
+            map.insert("promoted_tool".into(), JsonValue::from(pt.clone()));
         }
         if let Some(e) = &self.error {
             map.insert("error".into(), JsonValue::from(e.clone()));
@@ -125,12 +132,19 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
                     transactions: Vec::new(),
                     saved_module_path: None,
                     saved_trace_path: None,
+                    promoted_tool: None,
                     error: Some(format!("Invalid workspace path: {e}")),
                 };
             }
         },
         None => None,
     };
+
+    let toolbox = match &cfg.toolbox_dir {
+        Some(d) => Toolbox::open(d.clone()),
+        None => Toolbox::open_default(),
+    };
+    let toolbox_summary = toolbox.summary_for_prompt();
 
     let ws_files = collect_workspace_preview(&canonical_ws, &cfg.policy);
     let granted_summary = describe_policy(&cfg.policy);
@@ -155,6 +169,7 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
          3. Include an explicit `budget {{ ... }}` block and an `ensures |out| ...` postcondition on `run_goal`.\n\
          4. Include at least one `test \"...\" {{ ... }}` block that deterministically tests your logic using `mock` and `assert`.\n\
          5. Never use `while` loops; use `for x in list` or `loop max N`.\n\
+         6. You may reuse verified toolbox modules listed in `available_toolbox` via top-level `use <name>;` declarations.\n\
          \n\
          AULE v0.1 COMPACT SPECIFICATION:\n\
          {SPEC_COMPACT}"
@@ -176,6 +191,12 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
                     .collect(),
             ),
         );
+        if !toolbox_summary.is_empty() {
+            input_obj.insert(
+                "available_toolbox".into(),
+                JsonValue::Array(toolbox_summary.clone()),
+            );
+        }
         if let Some(ws) = &canonical_ws {
             input_obj.insert(
                 "workspace".into(),
@@ -271,7 +292,7 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
         let source = get_str_field(&plan_fields, "source", "");
         previous_source = Some(source.clone());
 
-        // Gate 1: Parse + Static Check
+        // Gate 1: Parse + Resolve Toolbox Imports + Static Check
         let virtual_file = format!("<goal:{module_name}>.aule");
         let (module, mut diags) = parse_module(&virtual_file, &source);
         if diags.has_errors() {
@@ -288,7 +309,24 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
             previous_feedback = Some(fb);
             continue;
         }
-        let (checked, check_diags) = check_module(&module);
+        let (resolved_module, import_diags) =
+            toolbox.resolve_imports(&module, canonical_ws.as_deref());
+        diags.extend(import_diags.items);
+        if diags.has_errors() {
+            let fb = diags.to_json().to_compact_string();
+            attempts.push(GoalAttempt {
+                attempt: attempt_idx,
+                module_name,
+                entry,
+                gate_reached: "gate1_imports".into(),
+                passed: false,
+                feedback: Some(fb.clone()),
+                tokens_used: used_tokens,
+            });
+            previous_feedback = Some(fb);
+            continue;
+        }
+        let (checked, check_diags) = check_module(&resolved_module);
         diags.extend(check_diags.items);
         if diags.has_errors() {
             let fb = diags.to_json().to_compact_string();
@@ -455,6 +493,19 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
                     }
                 }
 
+                let promoted_tool = match &cfg.promote_name {
+                    Some(pname) => match toolbox.promote(
+                        pname,
+                        &canonical_src,
+                        &cfg.goal,
+                        canonical_ws.as_deref(),
+                    ) {
+                        Ok(ent) => Some(ent.name),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+
                 attempts.push(GoalAttempt {
                     attempt: attempt_idx,
                     module_name: module_name.clone(),
@@ -476,6 +527,7 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
                     transactions: tx_summaries,
                     saved_module_path,
                     saved_trace_path,
+                    promoted_tool,
                     error: None,
                 };
             }
@@ -510,6 +562,7 @@ pub fn run_goal(cfg: GoalConfig) -> GoalReport {
         transactions: Vec::new(),
         saved_module_path: None,
         saved_trace_path: None,
+        promoted_tool: None,
         error: Some(format!(
             "Failed to satisfy goal within {max_attempts} autonomous attempt(s). Last feedback: {}",
             previous_feedback.unwrap_or_default()
@@ -551,6 +604,16 @@ fn verify_module_against_policy(
                 ("forge", "compile") => policy.forge_compile,
                 ("forge", "promote") => !policy.forge_promote.is_empty(),
                 ("sys", "clock") => policy.sys_clock,
+                ("macos", "notify") => policy.macos_notify,
+                ("macos", "spotlight") => !policy.macos_spotlight.is_empty(),
+                ("macos", "keychain") => match &cap.scope {
+                    CapScope::Literal(s) => {
+                        policy.macos_keychain.contains("*") || policy.macos_keychain.contains(s)
+                    }
+                    _ => !policy.macos_keychain.is_empty(),
+                },
+                ("macos", "clipboard_read") => policy.macos_clipboard_read,
+                ("macos", "clipboard_write") => policy.macos_clipboard_write,
                 _ => false,
             };
             if !ok {
@@ -634,6 +697,21 @@ fn describe_policy(policy: &CapabilityPolicy) -> Vec<String> {
     }
     if policy.sys_clock {
         out.push("sys.clock".into());
+    }
+    if policy.macos_notify {
+        out.push("macos.notify".into());
+    }
+    for p in &policy.macos_spotlight {
+        out.push(format!("macos.spotlight({})", p.display()));
+    }
+    for s in &policy.macos_keychain {
+        out.push(format!("macos.keychain(\"{s}\")"));
+    }
+    if policy.macos_clipboard_read {
+        out.push("macos.clipboard_read".into());
+    }
+    if policy.macos_clipboard_write {
+        out.push("macos.clipboard_write".into());
     }
     out
 }

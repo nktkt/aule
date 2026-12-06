@@ -1,0 +1,29 @@
+// Demonstrates macOS native capabilities (Spotlight + Notification + Keychain Secret isolation)
+// with deterministic offline mock tests.
+
+workflow find_and_notify(root: Path, query: String) -> Result<Int, String>
+  requires [macos.spotlight(root), macos.notify]
+  budget   { steps: 50_000, mem: 16MB, time: 15s }
+  ensures  |count| count >= 0
+{
+  let matches = macos.spotlight(root, query)?;
+  let msg = "Found " + int_to_string(matches.len()) + " item(s) matching: " + query;
+  macos.notify("Aule Spotlight", msg)?;
+  return Ok(matches.len());
+}
+
+tool fetch_with_keychain(url: String) -> Result<HttpResponse, String>
+  requires [macos.keychain("aule-api"), http.request("api.example.com")]
+  budget   { steps: 20_000, time: 15s }
+{
+  let token = macos.keychain_get("aule-api", "default")?;
+  return http.get_auth(url, "Authorization", token);
+}
+
+test "find_and_notify works with deterministic macos mocks" {
+  mock macos.spotlight("/notes", "Aule") => Ok([Path("/notes/spec.md"), Path("/notes/plan.md")]);
+  mock macos.notify("Aule Spotlight", "Found 2 item(s) matching: Aule") => Ok(());
+
+  let count = find_and_notify(Path("/notes"), "Aule")?;
+  assert(count == 2);
+}

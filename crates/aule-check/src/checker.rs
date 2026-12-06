@@ -304,6 +304,11 @@ impl<'a> Checker<'a> {
             "forge.promote",
             "secret.use",
             "sys.clock",
+            "macos.notify",
+            "macos.spotlight",
+            "macos.keychain",
+            "macos.clipboard_read",
+            "macos.clipboard_write",
         ];
         if !valid_caps.contains(&key.as_str()) {
             self.diags.push(
@@ -551,6 +556,31 @@ impl<'a> Checker<'a> {
                 CapSpec {
                     namespace: "sys".into(),
                     action: "clock".into(),
+                    scope: CapScope::None,
+                },
+                CapSpec {
+                    namespace: "macos".into(),
+                    action: "notify".into(),
+                    scope: CapScope::None,
+                },
+                CapSpec {
+                    namespace: "macos".into(),
+                    action: "spotlight".into(),
+                    scope: CapScope::Literal("*".into()),
+                },
+                CapSpec {
+                    namespace: "macos".into(),
+                    action: "keychain".into(),
+                    scope: CapScope::Literal("*".into()),
+                },
+                CapSpec {
+                    namespace: "macos".into(),
+                    action: "clipboard_read".into(),
+                    scope: CapScope::None,
+                },
+                CapSpec {
+                    namespace: "macos".into(),
+                    action: "clipboard_write".into(),
                     scope: CapScope::None,
                 },
             ],
@@ -1494,10 +1524,13 @@ impl<'a> Checker<'a> {
         scopes: &mut Vec<BTreeMap<String, LocalVar>>,
         ctx: &FnContext,
     ) -> Type {
-        // 1. Namespaced host/stdlib calls: `fs.glob(...)`, `http.get(...)`, `secret.get(...)`, `sys.now_ms()`, `log.info(...)`, `json.encode(...)`
+        // 1. Namespaced host/stdlib calls: `fs.*`, `http.*`, `secret.*`, `sys.*`, `log.*`, `json.*`, `macos.*`
         if let ExprKind::FieldAccess { object, field } = &callee.kind {
             if let ExprKind::Ident(ns) = &object.kind {
-                if matches!(ns.as_str(), "fs" | "http" | "secret" | "sys" | "log" | "json") {
+                if matches!(
+                    ns.as_str(),
+                    "fs" | "http" | "secret" | "sys" | "log" | "json" | "macos"
+                ) {
                     return self.check_host_call(ns, field, args, span, scopes, ctx);
                 }
             }
@@ -2097,6 +2130,158 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 Type::Unit
+            }
+            ("macos", "notify") => {
+                if args.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.notify` expects 2 arguments `(title: String, body: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                self.check_no_secret(&t0, &args[0].span, "macos.notify title");
+                self.check_no_secret(&t1, &args[1].span, "macos.notify body");
+                if !t0.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[0].span.clone(),
+                        format!("`macos.notify` title expects `String`, found `{t0}`"),
+                    ));
+                }
+                if !t1.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[1].span.clone(),
+                        format!("`macos.notify` body expects `String`, found `{t1}`"),
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "macos".into(),
+                        action: "notify".into(),
+                        scope: CapScope::None,
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
+            }
+            ("macos", "spotlight") => {
+                if args.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.spotlight` expects 2 arguments `(root: Path, query: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::Path), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                self.check_no_secret(&t1, &args[1].span, "macos.spotlight query");
+                if !t0.is_compatible(&Type::Path) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[0].span.clone(),
+                        format!("`macos.spotlight` root expects `Path`, found `{t0}`"),
+                    ));
+                }
+                if !t1.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[1].span.clone(),
+                        format!("`macos.spotlight` query expects `String`, found `{t1}`"),
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "macos".into(),
+                        action: "spotlight".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::List(Box::new(Type::Path))), Box::new(Type::String))
+            }
+            ("macos", "keychain_get") => {
+                if args.len() != 2 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.keychain_get` expects 2 arguments `(service: String, account: String)`",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                let t1 = self.check_expr(&args[1].value, Some(&Type::String), scopes, ctx);
+                if !t0.is_compatible(&Type::String) || !t1.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.keychain_get` expects `(String, String)`",
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "macos".into(),
+                        action: "keychain".into(),
+                        scope: extract_scope(&args[0].value, &ctx.param_names),
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::SecretString), Box::new(Type::String))
+            }
+            ("macos", "clipboard_read") => {
+                if !args.is_empty() {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.clipboard_read` takes no arguments",
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "macos".into(),
+                        action: "clipboard_read".into(),
+                        scope: CapScope::None,
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::String), Box::new(Type::String))
+            }
+            ("macos", "clipboard_write") => {
+                if args.len() != 1 {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        span.clone(),
+                        "`macos.clipboard_write` expects 1 `String` argument",
+                    ));
+                    return Type::Error;
+                }
+                let t0 = self.check_expr(&args[0].value, Some(&Type::String), scopes, ctx);
+                self.check_no_secret(&t0, &args[0].span, "macos.clipboard_write");
+                if !t0.is_compatible(&Type::String) {
+                    self.diags.push(Diagnostic::error(
+                        ErrorCode::TypeMismatch,
+                        args[0].span.clone(),
+                        format!("`macos.clipboard_write` expects `String`, found `{t0}`"),
+                    ));
+                }
+                self.require_capability(
+                    &CapSpec {
+                        namespace: "macos".into(),
+                        action: "clipboard_write".into(),
+                        scope: CapScope::None,
+                    },
+                    span,
+                    ctx,
+                );
+                Type::Result(Box::new(Type::Unit), Box::new(Type::String))
             }
             _ => {
                 self.diags.push(Diagnostic::error(

@@ -53,13 +53,18 @@ cargo run --bin aule -- run examples/local_workspace_tx.aule \
 # Deterministically replay a recorded trace 100% offline (zero FS/LLM calls)
 cargo run --bin aule -- replay examples/local_workspace_tx.aule --trace /tmp/trace.json --pretty
 
-# Autonomous zero-human-intervention goal execution (DeepSeek forges -> checks -> tests -> APFS executes)
+# Autonomous zero-human-intervention goal execution (DeepSeek forges -> checks -> tests -> APFS executes -> promotes to toolbox)
 export DEEPSEEK_API_KEY="sk-..."
 cargo run --bin aule -- goal "Scan all markdown files and write SUMMARY.md" \
   --workspace /tmp/my_docs \
   --grant fs.write:/tmp/my_docs \
   --save-dir /tmp/forged_out \
+  --promote md_summarizer \
   --pretty
+
+# Manage the verified persistent toolbox (~/.aule/toolbox)
+cargo run --bin aule -- toolbox promote examples/macos_toolbox_demo.aule --name macos_demo --desc "Spotlight + Notify helper" --pretty
+cargo run --bin aule -- toolbox list --pretty
 ```
 
 ---
@@ -69,11 +74,11 @@ cargo run --bin aule -- goal "Scan all markdown files and write SUMMARY.md" \
 ```text
 crates/
 ├── aule-diag/     # Spans, error codes, structured JSON diagnostics, built-in RFC 8259 JSON engine
-├── aule-syntax/   # Lexer, recursive-descent parser, AST, canonical formatter
+├── aule-syntax/   # Lexer, recursive-descent parser (`use`, types, 3-tier fns), AST, canonical formatter
 ├── aule-check/    # Bidirectional type checker, 3-tier effects, capability subsumption, Secret<T> isolation, JSON Schema
 ├── aule-vm/       # Bytecode compiler, budget-bounded stack VM, ensures verification, MockHost, offline forge verifier
-├── aule-host/     # CapabilityPolicy sandbox, macOS APFS clonefile(2) transactions, DeepSeek client, ReplayHost, GoalRunner
-└── aule-cli/      # Unified `aule` CLI (`check`, `test`, `inspect`, `fmt`, `run`, `replay`, `goal`)
+├── aule-host/     # CapabilityPolicy, APFS clonefile(2) transactions, DeepSeek client, ReplayHost, GoalRunner, Toolbox, macOS native
+└── aule-cli/      # Unified `aule` CLI (`check`, `test`, `inspect`, `fmt`, `run`, `replay`, `goal`, `toolbox`)
 docs/
 └── SPEC_COMPACT.md  # Compact specification embedded into the binary for DeepSeek prompt injection
 std/
@@ -82,6 +87,7 @@ examples/
 ├── summarize_docs.aule
 ├── self_forge.aule
 ├── local_workspace_tx.aule
+├── macos_toolbox_demo.aule
 └── security_violations.aule
 ```
 
@@ -90,4 +96,4 @@ examples/
 - [x] **Phase 1**: Zero-dependency language core, static capability/secret/effect/budget checker, bounded bytecode VM, built-in `test`/`mock`, offline `forge` verifier, `aule` CLI
 - [x] **Phase 2**: `aule-host` — sandboxed FS (symlink/traversal confinement), macOS APFS `clonefile(2)` copy-on-write transactions & auto-rollback, DeepSeek OpenAI-compatible provider (`fast` / `reason`, schema-validated auto-retry), `aule run` & deterministic offline `aule replay`
 - [x] **Phase 3**: Full autonomous `aule goal` 4-gate self-forging & self-repairing harness loop (`check` → policy double-lock → built-in `test` → APFS transactional execution & rollback → artifact + replay trace persistence)
-- [ ] **Phase 4**: Persistent verified toolbox registry (`~/.aule/toolbox/`) & optional macOS native Swift bridge
+- [x] **Phase 4**: Verified persistent toolbox registry (`~/.aule/toolbox/`, `aule toolbox`, `use <mod>;` import resolution, automatic toolbox reuse & `--promote` in `aule goal`) + capability-gated macOS native integrations (`macos.notify`, `macos.spotlight`, `macos.keychain_get` → `Secret<String>`, `macos.clipboard_read` / `macos.clipboard_write`)

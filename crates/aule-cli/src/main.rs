@@ -1,10 +1,10 @@
 use aule_check::{check_module, Type};
-use aule_diag::{CheckReport, JsonValue};
+use aule_diag::{CheckReport, DiagnosticBag, JsonValue};
 use aule_host::{
     run_goal, CapabilityPolicy, ExecutionTrace, GoalConfig, LlmConfig, RealHost, ReplayHost,
-    TxSummary,
+    Toolbox, TxSummary,
 };
-use aule_syntax::{format_module, parse_module, FnKind};
+use aule_syntax::{format_module, parse_module, FnKind, Module};
 use aule_vm::{compile_module, run_tests, Value, Vm};
 use std::collections::BTreeMap;
 use std::env;
@@ -26,6 +26,10 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+    if cmd == "toolbox" {
+        return cmd_toolbox(&args[1..]);
+    }
+
     let mut format = OutputFormat::Json;
     let mut check_only = false;
     let mut transactional = true;
@@ -34,6 +38,8 @@ fn main() -> ExitCode {
     let mut record_path: Option<String> = None;
     let mut workspace: Option<String> = None;
     let mut save_dir: Option<String> = None;
+    let mut toolbox_dir: Option<String> = None;
+    let mut promote_name: Option<String> = None;
     let mut model_profile = "reason".to_string();
     let mut max_attempts: usize = 5;
     let mut grants: Vec<String> = Vec::new();
@@ -78,6 +84,20 @@ fn main() -> ExitCode {
             "--save-dir" => {
                 if let Some(val) = args.get(i + 1) {
                     save_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--toolbox" => {
+                if let Some(val) = args.get(i + 1) {
+                    toolbox_dir = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--promote" => {
+                if let Some(val) = args.get(i + 1) {
+                    promote_name = Some(val.clone());
                     i += 2;
                     continue;
                 }
@@ -141,6 +161,11 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    let toolbox = match &toolbox_dir {
+        Some(d) => Toolbox::open(PathBuf::from(d)),
+        None => Toolbox::open_default(),
+    };
+
     if cmd == "goal" {
         let Some(goal_text) = file_arg else {
             eprintln!("Missing `<goal>` prompt string for `aule goal`");
@@ -155,6 +180,8 @@ fn main() -> ExitCode {
             max_attempts,
             transactional,
             save_dir,
+            toolbox_dir,
+            promote_name,
             format,
         );
     }
@@ -178,13 +205,14 @@ fn main() -> ExitCode {
     };
 
     match cmd {
-        "check" => cmd_check(&path, &src, format),
-        "test" => cmd_test(&path, &src, format),
-        "inspect" => cmd_inspect(&path, &src, format),
+        "check" => cmd_check(&path, &src, &toolbox, format),
+        "test" => cmd_test(&path, &src, &toolbox, format),
+        "inspect" => cmd_inspect(&path, &src, &toolbox, format),
         "fmt" => cmd_fmt(&path, &src, check_only),
         "run" => cmd_run(
             &path,
             &src,
+            &toolbox,
             entry,
             call_args,
             grants,
@@ -192,7 +220,7 @@ fn main() -> ExitCode {
             record_path,
             format,
         ),
-        "replay" => cmd_replay(&path, &src, trace_path, format),
+        "replay" => cmd_replay(&path, &src, &toolbox, trace_path, format),
         other => {
             eprintln!("Unknown subcommand `{other}`");
             print_usage();
@@ -201,8 +229,262 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_check(path: &str, src: &str, format: OutputFormat) -> ExitCode {
+fn parse_and_resolve(path: &str, src: &str, toolbox: &Toolbox) -> (Module, DiagnosticBag) {
     let (module, mut diags) = parse_module(path, src);
+    if diags.has_errors() {
+        return (module, diags);
+    }
+    let base_dir = Path::new(path).parent();
+    let (resolved, import_diags) = toolbox.resolve_imports(&module, base_dir);
+    diags.extend(import_diags.items);
+    (resolved, diags)
+}
+
+fn cmd_toolbox(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!(
+            "USAGE:\n\
+             \taule toolbox list [--toolbox <dir>] [--json | --pretty]\n\
+             \taule toolbox promote <file.aule> --name <name> [--desc <text>] [--toolbox <dir>] [--json | --pretty]\n\
+             \taule toolbox inspect <name> [--toolbox <dir>] [--json | --pretty]\n\
+             \taule toolbox remove <name> [--toolbox <dir>]"
+        );
+        return ExitCode::from(2);
+    }
+
+    let sub = args[0].as_str();
+    let mut format = OutputFormat::Json;
+    let mut toolbox_dir: Option<String> = None;
+    let mut name_opt: Option<String> = None;
+    let mut desc = String::new();
+    let mut pos_arg: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pretty" => format = OutputFormat::Pretty,
+            "--json" => format = OutputFormat::Json,
+            "--toolbox" => {
+                if let Some(v) = args.get(i + 1) {
+                    toolbox_dir = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--name" => {
+                if let Some(v) = args.get(i + 1) {
+                    name_opt = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            "--desc" => {
+                if let Some(v) = args.get(i + 1) {
+                    desc = v.clone();
+                    i += 2;
+                    continue;
+                }
+            }
+            other if !other.starts_with('-') && pos_arg.is_none() => {
+                pos_arg = Some(other.to_string());
+            }
+            other => {
+                eprintln!("Unknown toolbox argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let tb = match toolbox_dir {
+        Some(d) => Toolbox::open(PathBuf::from(d)),
+        None => Toolbox::open_default(),
+    };
+
+    match sub {
+        "list" => match tb.list() {
+            Ok(entries) => {
+                match format {
+                    OutputFormat::Json => {
+                        let out = JsonValue::object([
+                            ("ok", JsonValue::Bool(true)),
+                            ("toolbox_dir", JsonValue::from(tb.root.to_string_lossy().into_owned())),
+                            (
+                                "tools",
+                                JsonValue::Array(entries.iter().map(|e| e.to_json()).collect()),
+                            ),
+                        ]);
+                        println!("{}", out.to_pretty_string());
+                    }
+                    OutputFormat::Pretty => {
+                        println!("Toolbox ({}) — {} verified module(s):", tb.root.display(), entries.len());
+                        for e in &entries {
+                            println!(
+                                "  - {} ({} tests) | caps=[{}] | exports=[{}]",
+                                e.name,
+                                e.passed_tests,
+                                e.capabilities.join(", "),
+                                e.exports.join(", ")
+                            );
+                            if !e.description.is_empty() {
+                                println!("      {}", e.description);
+                            }
+                        }
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                println!(
+                    "{}",
+                    JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                        .to_pretty_string()
+                );
+                ExitCode::from(1)
+            }
+        },
+        "promote" => {
+            let Some(file) = pos_arg else {
+                eprintln!("`aule toolbox promote` requires `<file.aule>`");
+                return ExitCode::from(2);
+            };
+            let name = name_opt.unwrap_or_else(|| {
+                Path::new(&file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "tool".into())
+            });
+            let src = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([
+                            ("ok", JsonValue::Bool(false)),
+                            ("error", JsonValue::from(format!("Failed reading `{file}`: {e}"))),
+                        ])
+                        .to_pretty_string()
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            match tb.promote(&name, &src, &desc, Path::new(&file).parent()) {
+                Ok(entry) => {
+                    match format {
+                        OutputFormat::Json => {
+                            let out = JsonValue::object([
+                                ("ok", JsonValue::Bool(true)),
+                                ("promoted", entry.to_json()),
+                            ]);
+                            println!("{}", out.to_pretty_string());
+                        }
+                        OutputFormat::Pretty => {
+                            println!(
+                                "[PROMOTED] `{}` ({} tests passed) -> {}",
+                                entry.name, entry.passed_tests, entry.source_path
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                            .to_pretty_string()
+                    );
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "inspect" => {
+            let Some(name) = pos_arg else {
+                eprintln!("`aule toolbox inspect` requires `<name>`");
+                return ExitCode::from(2);
+            };
+            match tb.get(&name) {
+                Ok(Some((entry, src))) => {
+                    match format {
+                        OutputFormat::Json => {
+                            let out = JsonValue::object([
+                                ("ok", JsonValue::Bool(true)),
+                                ("entry", entry.to_json()),
+                                ("source", JsonValue::from(src)),
+                            ]);
+                            println!("{}", out.to_pretty_string());
+                        }
+                        OutputFormat::Pretty => {
+                            println!("Tool: {} ({} tests)", entry.name, entry.passed_tests);
+                            println!("Path: {}", entry.source_path);
+                            println!("Capabilities: [{}]", entry.capabilities.join(", "));
+                            println!("Exports:\n  {}", entry.exports.join("\n  "));
+                            println!("\n--- source ---\n{src}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([
+                            ("ok", JsonValue::Bool(false)),
+                            ("error", JsonValue::from(format!("Tool `{name}` not found in toolbox"))),
+                        ])
+                        .to_pretty_string()
+                    );
+                    ExitCode::from(1)
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                            .to_pretty_string()
+                    );
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "remove" => {
+            let Some(name) = pos_arg else {
+                eprintln!("`aule toolbox remove` requires `<name>`");
+                return ExitCode::from(2);
+            };
+            match tb.remove(&name) {
+                Ok(removed) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([
+                            ("ok", JsonValue::Bool(removed)),
+                            ("name", JsonValue::from(name)),
+                            ("removed", JsonValue::Bool(removed)),
+                        ])
+                        .to_pretty_string()
+                    );
+                    if removed {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        JsonValue::object([("ok", JsonValue::Bool(false)), ("error", JsonValue::from(e))])
+                            .to_pretty_string()
+                    );
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown toolbox subcommand `{other}`");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_check(path: &str, src: &str, toolbox: &Toolbox, format: OutputFormat) -> ExitCode {
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
     if !diags.has_errors() {
         let (_, check_diags) = check_module(&module);
         diags.extend(check_diags.items);
@@ -213,7 +495,7 @@ fn cmd_check(path: &str, src: &str, format: OutputFormat) -> ExitCode {
         OutputFormat::Pretty => {
             if report.ok {
                 println!(
-                    "ok: `{path}` passed syntax, type, capability, secret, and budget checks."
+                    "ok: `{path}` passed syntax, import, type, capability, secret, and budget checks."
                 );
             } else {
                 for d in &report.diagnostics {
@@ -229,8 +511,8 @@ fn cmd_check(path: &str, src: &str, format: OutputFormat) -> ExitCode {
     }
 }
 
-fn cmd_test(path: &str, src: &str, format: OutputFormat) -> ExitCode {
-    let (module, mut diags) = parse_module(path, src);
+fn cmd_test(path: &str, src: &str, toolbox: &Toolbox, format: OutputFormat) -> ExitCode {
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
     if !diags.has_errors() {
         let (checked, check_diags) = check_module(&module);
         diags.extend(check_diags.items);
@@ -277,8 +559,8 @@ fn cmd_test(path: &str, src: &str, format: OutputFormat) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn cmd_inspect(path: &str, src: &str, format: OutputFormat) -> ExitCode {
-    let (module, mut diags) = parse_module(path, src);
+fn cmd_inspect(path: &str, src: &str, toolbox: &Toolbox, format: OutputFormat) -> ExitCode {
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
     if !diags.has_errors() {
         let (checked, check_diags) = check_module(&module);
         diags.extend(check_diags.items);
@@ -330,6 +612,7 @@ fn cmd_inspect(path: &str, src: &str, format: OutputFormat) -> ExitCode {
 fn cmd_run(
     path: &str,
     src: &str,
+    toolbox: &Toolbox,
     entry_opt: Option<String>,
     raw_args: Vec<String>,
     grants: Vec<String>,
@@ -337,7 +620,7 @@ fn cmd_run(
     record_path: Option<String>,
     format: OutputFormat,
 ) -> ExitCode {
-    let (module, mut diags) = parse_module(path, src);
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
     if !diags.has_errors() {
         let (checked, check_diags) = check_module(&module);
         diags.extend(check_diags.items);
@@ -530,6 +813,7 @@ fn cmd_run(
 fn cmd_replay(
     path: &str,
     src: &str,
+    toolbox: &Toolbox,
     trace_path: Option<String>,
     format: OutputFormat,
 ) -> ExitCode {
@@ -549,7 +833,7 @@ fn cmd_replay(
         }
     };
 
-    let (module, mut diags) = parse_module(path, src);
+    let (module, mut diags) = parse_and_resolve(path, src, toolbox);
     if !diags.has_errors() {
         let (checked, check_diags) = check_module(&module);
         diags.extend(check_diags.items);
@@ -642,7 +926,7 @@ fn parse_cli_arg(raw: &str, ty: &Type) -> Result<Value, String> {
     }
 }
 
-fn emit_check_failure(path: &str, diags: aule_diag::DiagnosticBag, format: OutputFormat) {
+fn emit_check_failure(path: &str, diags: DiagnosticBag, format: OutputFormat) {
     let report = CheckReport::from_bag(path, diags);
     match format {
         OutputFormat::Json => println!("{}", report.to_json().to_pretty_string()),
@@ -686,6 +970,8 @@ fn cmd_goal(
     max_attempts: usize,
     transactional: bool,
     save_dir: Option<String>,
+    toolbox_dir: Option<String>,
+    promote_name: Option<String>,
     format: OutputFormat,
 ) -> ExitCode {
     let mut policy = CapabilityPolicy::new();
@@ -709,6 +995,8 @@ fn cmd_goal(
         max_attempts,
         transactional,
         save_dir: save_dir.map(PathBuf::from),
+        toolbox_dir: toolbox_dir.map(PathBuf::from),
+        promote_name,
     });
 
     match format {
@@ -747,6 +1035,9 @@ fn cmd_goal(
             if let Some(p) = &report.saved_trace_path {
                 println!("  replay trace:  {p}");
             }
+            if let Some(pt) = &report.promoted_tool {
+                println!("  promoted tool: {pt}");
+            }
             if let Some(err) = &report.error {
                 println!("  error: {err}");
             }
@@ -764,12 +1055,13 @@ fn print_usage() {
     eprintln!(
         "Aule v0.1 — AI-Native Autonomous Harness & Language\n\n\
          USAGE:\n\
-         \taule check   <file.aule> [--json | --pretty]\n\
-         \taule test    <file.aule> [--json | --pretty]\n\
-         \taule inspect <file.aule> [--json | --pretty]\n\
+         \taule check   <file.aule> [--toolbox <dir>] [--json | --pretty]\n\
+         \taule test    <file.aule> [--toolbox <dir>] [--json | --pretty]\n\
+         \taule inspect <file.aule> [--toolbox <dir>] [--json | --pretty]\n\
          \taule fmt     <file.aule> [--check]\n\
-         \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--json | --pretty]\n\
-         \taule replay  <file.aule> --trace <trace.json> [--json | --pretty]\n\
-         \taule goal    \"<goal>\" [--workspace <dir>] [--grant <cap>...] [--model reason|fast] [--max-attempts N] [--save-dir <dir>] [--no-tx] [--json | --pretty]"
+         \taule run     <file.aule> [--entry <fn>] [--arg <v>...] [--grant <cap>...] [--no-tx] [--record <trace.json>] [--toolbox <dir>] [--json | --pretty]\n\
+         \taule replay  <file.aule> --trace <trace.json> [--toolbox <dir>] [--json | --pretty]\n\
+         \taule goal    \"<goal>\" [--workspace <dir>] [--grant <cap>...] [--model reason|fast] [--max-attempts N] [--save-dir <dir>] [--promote <name>] [--toolbox <dir>] [--no-tx] [--json | --pretty]\n\
+         \taule toolbox <list | promote | inspect | remove> ..."
     );
 }

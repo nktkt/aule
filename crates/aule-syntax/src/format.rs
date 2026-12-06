@@ -30,6 +30,9 @@ impl Formatter {
 
     fn fmt_item(&mut self, item: &Item) {
         match item {
+            Item::Use(u) => {
+                self.out.push_str(&format!("use {};", u.module_name));
+            }
             Item::Type(t) => {
                 self.out.push_str(&format!("type {} {{\n", t.name));
                 self.indent += 1;

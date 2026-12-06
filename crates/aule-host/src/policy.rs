@@ -13,6 +13,11 @@ pub struct CapabilityPolicy {
     pub forge_compile: bool,
     pub forge_promote: BTreeSet<String>,
     pub sys_clock: bool,
+    pub macos_notify: bool,
+    pub macos_spotlight: Vec<PathBuf>,
+    pub macos_keychain: BTreeSet<String>,
+    pub macos_clipboard_read: bool,
+    pub macos_clipboard_write: bool,
 }
 
 impl CapabilityPolicy {
@@ -70,9 +75,26 @@ impl CapabilityPolicy {
             "sys.clock" => {
                 self.sys_clock = true;
             }
+            "macos.notify" => {
+                self.macos_notify = true;
+            }
+            "macos.spotlight" => {
+                let p = scope.ok_or("`macos.spotlight` grant requires a path: `macos.spotlight:/dir`")?;
+                self.macos_spotlight.push(canonicalize_root(Path::new(p))?);
+            }
+            "macos.keychain" => {
+                let svc = scope.ok_or("`macos.keychain` grant requires service: `macos.keychain:svc`")?;
+                self.macos_keychain.insert(svc.to_string());
+            }
+            "macos.clipboard_read" => {
+                self.macos_clipboard_read = true;
+            }
+            "macos.clipboard_write" => {
+                self.macos_clipboard_write = true;
+            }
             other => {
                 return Err(format!(
-                    "Unknown grant `{other}`. Valid grants: fs.read:<path>, fs.write:<path>, http.request:<host>, llm.call:<profile>, secret.use:<name>, forge.compile, forge.promote:<ns>, sys.clock"
+                    "Unknown grant `{other}`. Valid grants: fs.read:<path>, fs.write:<path>, http.request:<host>, llm.call:<profile>, secret.use:<name>, forge.compile, forge.promote:<ns>, sys.clock, macos.notify, macos.spotlight:<path>, macos.keychain:<service>, macos.clipboard_read, macos.clipboard_write"
                 ));
             }
         }
@@ -237,6 +259,83 @@ impl CapabilityPolicy {
             "Sandbox denied `sys.clock`",
         )
         .with_hint("Pass `--grant sys.clock` to authorize clock reads."))
+    }
+
+    pub fn check_macos_notify(&self, span: &Span) -> Result<(), Diagnostic> {
+        if self.macos_notify {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            "Sandbox denied `macos.notify`",
+        )
+        .with_hint("Pass `--grant macos.notify` to authorize macOS notifications."))
+    }
+
+    pub fn resolve_spotlight_root(&self, raw: &str, span: &Span) -> Result<PathBuf, Diagnostic> {
+        let resolved = resolve_path_safely(Path::new(raw)).map_err(|e| {
+            Diagnostic::error(
+                ErrorCode::RuntimeError,
+                span.clone(),
+                format!("Invalid Spotlight path `{raw}`: {e}"),
+            )
+        })?;
+        for root in &self.macos_spotlight {
+            if resolved.starts_with(root) {
+                return Ok(resolved);
+            }
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            format!("Sandbox denied `macos.spotlight` for `{raw}`"),
+        )
+        .with_available(
+            self.macos_spotlight
+                .iter()
+                .map(|p| format!("macos.spotlight({})", p.display()))
+                .collect(),
+        )
+        .with_hint("Pass `--grant macos.spotlight:<dir>` to authorize Spotlight search."))
+    }
+
+    pub fn check_macos_keychain(&self, service: &str, span: &Span) -> Result<(), Diagnostic> {
+        if self.macos_keychain.contains("*") || self.macos_keychain.contains(service) {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            format!("Sandbox denied `macos.keychain(\"{service}\")`"),
+        )
+        .with_hint(format!(
+            "Pass `--grant macos.keychain:{service}` to authorize Keychain access."
+        )))
+    }
+
+    pub fn check_macos_clipboard_read(&self, span: &Span) -> Result<(), Diagnostic> {
+        if self.macos_clipboard_read {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            "Sandbox denied `macos.clipboard_read`",
+        )
+        .with_hint("Pass `--grant macos.clipboard_read` to authorize reading the clipboard."))
+    }
+
+    pub fn check_macos_clipboard_write(&self, span: &Span) -> Result<(), Diagnostic> {
+        if self.macos_clipboard_write {
+            return Ok(());
+        }
+        Err(Diagnostic::error(
+            ErrorCode::CapMissing,
+            span.clone(),
+            "Sandbox denied `macos.clipboard_write`",
+        )
+        .with_hint("Pass `--grant macos.clipboard_write` to authorize writing to the clipboard."))
     }
 }
 

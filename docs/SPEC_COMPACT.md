@@ -2,7 +2,8 @@
 
 Aule is a strict, capability-safe, resource-bounded language for autonomous AI harnesses and local tools.
 
-## 1. Top-Level Declarations (Only 5 Kinds)
+## 1. Top-Level Declarations (Only 6 Kinds)
+0. `use module_name;` — Import verified declarations (`type`, `enum`, `pure fn`, `tool`, `workflow`) from a sibling `.aule` file or `~/.aule/toolbox/`.
 1. `type Name { field: Type, ... }` — Record type (maps 1:1 to JSON Schema for `infer`).
 2. `enum Name { UnitVariant, DataVariant(Type), ... }` — Tagged enum.
 3. `pure fn name(p: Type, ...) -> RetType { ... }` — Pure deterministic function. NO `requires`, NO `budget`, NO host calls, NO `infer`/`forge`.
@@ -37,6 +38,10 @@ Aule is a strict, capability-safe, resource-bounded language for autonomous AI h
 - `forge.promote(namespace)` — Promote verified module to toolbox
 - `secret.use(name)` — Read `Secret<String>` by name
 - `sys.clock` — Read current timestamp
+- `macos.notify` — Send macOS user notification
+- `macos.spotlight(root)` — Spotlight search confined to `root`
+- `macos.keychain(service)` — Read `Secret<String>` from macOS Keychain
+- `macos.clipboard_read` / `macos.clipboard_write` — Read/write macOS clipboard
 
 ## 5. Budgets (`budget { ... }` — Mandatory on `tool` and `workflow`)
 Keys: `steps` (`Int`), `mem` (`BytesSize`, e.g. `16MB`), `time` (`Duration`, e.g. `60s`), `llm_calls` (`Int`, `workflow` only), `tokens` (`Int`).
@@ -53,6 +58,11 @@ Keys: `steps` (`Int`), `mem` (`BytesSize`, e.g. `16MB`), `time` (`Duration`, e.g
 - `secret.get(name: String) -> Result<Secret<String>, String>`
 - `sys.now_ms() -> Int`
 - `log.info(msg: String) -> Unit`
+- `macos.notify(title: String, body: String) -> Result<Unit, String>`
+- `macos.spotlight(root: Path, query: String) -> Result<List<Path>, String>`
+- `macos.keychain_get(service: String, account: String) -> Result<Secret<String>, String>`
+- `macos.clipboard_read() -> Result<String, String>`
+- `macos.clipboard_write(text: String) -> Result<Unit, String>`
 - Pure helpers: `int_to_string(Int) -> String`, `string_to_int(String) -> Result<Int, String>`, `json.encode(T) -> String`
 - Methods:
   - `String`: `.len()`, `.trim()`, `.to_lower()`, `.to_upper()`, `.contains(s)`, `.starts_with(s)`, `.ends_with(s)`, `.split(sep)`, `.replace(a, b)`

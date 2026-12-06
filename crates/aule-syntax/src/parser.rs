@@ -108,6 +108,7 @@ impl Parser {
         let tok = self.peek().clone();
         let name = match &tok.kind {
             TokenKind::Ident(s) => s.clone(),
+            TokenKind::Use => "use".into(),
             TokenKind::Type => "type".into(),
             TokenKind::Max => "max".into(),
             TokenKind::In => "in".into(),
@@ -139,7 +140,8 @@ impl Parser {
     fn sync_top_level(&mut self) {
         while !self.at_eof() {
             match self.peek_kind() {
-                TokenKind::Type
+                TokenKind::Use
+                | TokenKind::Type
                 | TokenKind::Enum
                 | TokenKind::Pure
                 | TokenKind::Tool
@@ -172,6 +174,7 @@ impl Parser {
         while !self.at_eof() {
             let start_pos = self.pos;
             let item = match self.peek_kind() {
+                TokenKind::Use => self.parse_use_decl().map(Item::Use),
                 TokenKind::Type => self.parse_type_decl().map(Item::Type),
                 TokenKind::Enum => self.parse_enum_decl().map(Item::Enum),
                 TokenKind::Pure => self.parse_fn_decl(FnKind::Pure).map(Item::Fn),
@@ -202,6 +205,7 @@ impl Parser {
                             ),
                         )
                         .with_available(vec![
+                            "use".into(),
                             "type".into(),
                             "enum".into(),
                             "pure fn".into(),
@@ -222,6 +226,16 @@ impl Parser {
             }
         }
         items
+    }
+
+    fn parse_use_decl(&mut self) -> Option<UseDecl> {
+        let kw = self.expect(&TokenKind::Use, "`use`")?;
+        let (module_name, _) = self.expect_ident("module name")?;
+        let semi = self.expect(&TokenKind::Semicolon, "`;`")?;
+        Some(UseDecl {
+            module_name,
+            span: kw.span.merge(&semi.span),
+        })
     }
 
     fn parse_type_decl(&mut self) -> Option<TypeDecl> {
@@ -1425,6 +1439,7 @@ impl Parser {
 
 fn token_desc(kind: &TokenKind) -> String {
     match kind {
+        TokenKind::Use => "use".into(),
         TokenKind::Type => "type".into(),
         TokenKind::Enum => "enum".into(),
         TokenKind::Pure => "pure".into(),
